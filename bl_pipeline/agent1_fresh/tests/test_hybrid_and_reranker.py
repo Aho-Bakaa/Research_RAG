@@ -1,5 +1,9 @@
 """test_hybrid_and_reranker.py — Unit tests for BM25, RRF fusion, and Cross-Encoder re-ranking."""
-import pytest
+try:
+    import pytest
+except ImportError:
+    pytest = None  # type: ignore
+
 from bl_pipeline.rag.hybrid_search import (
     SimpleBM25,
     apply_hybrid_search,
@@ -16,6 +20,7 @@ def test_tokenize_scientific_text():
     assert "6.91" in tokens
     assert "re_theta_t" in tokens
     assert "tu" in tokens
+    print("PASS  test_tokenize_scientific_text")
 
 
 def test_simple_bm25_exact_formula_boost():
@@ -34,6 +39,7 @@ def test_simple_bm25_exact_formula_boost():
     # Candidate c2 contains the exact formula numbers and names, so it must have the highest BM25 score
     assert scores[1] > scores[0]
     assert scores[1] > scores[2]
+    print("PASS  test_simple_bm25_exact_formula_boost")
 
 
 def test_rrf_fusion():
@@ -50,6 +56,7 @@ def test_rrf_fusion():
     assert len(fused) == 2
     assert "rrf_score" in fused[0]
     assert fused[0]["rrf_score"] > 0.0
+    print("PASS  test_rrf_fusion")
 
 
 def test_apply_hybrid_search():
@@ -63,6 +70,7 @@ def test_apply_hybrid_search():
     assert len(fused) == 2
     # Even if dense search returned doc_general first, doc_exact should be elevated by BM25
     assert fused[0]["chunk_id"] == "doc_exact"
+    print("PASS  test_apply_hybrid_search")
 
 
 def test_cross_encoder_reranker_fallback_or_live():
@@ -73,3 +81,14 @@ def test_cross_encoder_reranker_fallback_or_live():
     ]
     out = reranker.rerank("query", candidates, top_k=2)
     assert len(out) == 2
+    print("PASS  test_cross_encoder_reranker_fallback_or_live")
+
+
+if __name__ == "__main__":
+    test_tokenize_scientific_text()
+    test_simple_bm25_exact_formula_boost()
+    test_rrf_fusion()
+    test_apply_hybrid_search()
+    test_cross_encoder_reranker_fallback_or_live()
+    print("------------------------------------------------------------")
+    print("All hybrid search and reranker tests passed!")
