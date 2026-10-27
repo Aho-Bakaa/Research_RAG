@@ -186,7 +186,7 @@ class ScientificCorpusBM25:
             df = len(postings)
             self.idf[term] = math.log(1.0 + (self.num_docs - df + 0.5) / (df + 0.5))
 
-    def search(self, query: str, top_n: int = 30) -> list[dict[str, Any]]:
+    def search(self, query: str, top_n: int = 30, allow_author_boost: bool = True) -> list[dict[str, Any]]:
         clean_query = normalize_scientific_text(query)
         query_tokens = tokenize_scientific_text(clean_query)
         doc_scores: dict[int, float] = defaultdict(float)
@@ -207,13 +207,14 @@ class ScientificCorpusBM25:
                 denominator = tf + self.k1 * (1.0 - self.b + self.b * (doc_len / self.avg_doc_len))
                 doc_scores[doc_idx] += idf_val * (numerator / denominator)
                 
-        # Primary authorship attribution boost: if document paper_id matches query author tokens
-        for doc_idx, score in list(doc_scores.items()):
-            paper_id = self.docs[doc_idx]["paper_id"]
-            author_matches = sum(1 for t in query_tokens if t in paper_id and len(t) > 3)
-            has_year_match = (query_year is not None and query_year in paper_id)
-            if author_matches >= 2 or (author_matches >= 1 and has_year_match):
-                doc_scores[doc_idx] += 4.0
+        # Optional authorship attribution boost (can be disabled via --no-author-boost for open discovery)
+        if allow_author_boost:
+            for doc_idx, score in list(doc_scores.items()):
+                paper_id = self.docs[doc_idx]["paper_id"]
+                author_matches = sum(1 for t in query_tokens if t in paper_id and len(t) > 3)
+                has_year_match = (query_year is not None and query_year in paper_id)
+                if author_matches >= 2 or (author_matches >= 1 and has_year_match):
+                    doc_scores[doc_idx] += 4.0
                 
         if not doc_scores:
             return []
@@ -816,6 +817,7 @@ def run_scaled_50q_benchmark(
     min_cross_encoder_score: float = -1.5,
     groq_delay_s: float = 2.0,
     limit_queries: int | None = None,
+    allow_author_boost: bool = True,
 ):
     data_dir_path = Path(data_dir)
     print(f"\n{'='*85}")
@@ -918,7 +920,7 @@ def run_scaled_50q_benchmark(
         else:
             # Pure Unbiased Hybrid Retrieval Path
             # A. Full Corpus BM25 on child chunks
-            bm25_top = corpus_bm25.search(query, top_n=25)
+            bm25_top = corpus_bm25.search(query, top_n=25, allow_author_boost=allow_author_boost)
 
             # B. Dense Qdrant Multi-Track Search (focused on text and equation child tracks)
             query_emb = embedder.encode([query], convert_to_numpy=True)[0].tolist()
@@ -1147,10 +1149,12 @@ if __name__ == "__main__":
     parser.add_argument("--limit", type=int, default=None, help="Limit number of queries to evaluate")
     parser.add_argument("--min-score", type=float, default=-1.5, help="Minimum cross-encoder logit threshold")
     parser.add_argument("--groq-delay", type=float, default=2.0, help="Delay between Groq requests in seconds")
+    parser.add_argument("--no-author-boost", action="store_true", help="Disable BM25 paper_id author/year boost to test open-ended discovery")
     args = parser.parse_args()
 
     run_scaled_50q_benchmark(
         min_cross_encoder_score=args.min_score,
         groq_delay_s=args.groq_delay,
         limit_queries=args.limit,
+        allow_author_boost=not args.no_author_boost,
     )
