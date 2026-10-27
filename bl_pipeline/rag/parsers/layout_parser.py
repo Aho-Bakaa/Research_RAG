@@ -14,7 +14,10 @@ import re
 from pathlib import Path
 from typing import Any, Tuple
 
-import fitz  # PyMuPDF
+try:
+    import fitz  # PyMuPDF
+except ImportError:
+    fitz = None  # type: ignore
 
 from bl_pipeline.rag.parsers.scientific_normalizer import normalize_scientific_text
 from bl_pipeline.rag.schema import DocumentElement, ElementType

@@ -5,7 +5,7 @@ Implements section 8 of RAG_ARCHITECTURE.md:
 - Cross-reference edges ('refers_to') for Eq. (X), Fig. Y, Table Z via deterministic regex
 - Citation edges ('cites') between papers parsed from bibliographies
 - Zero index-time LLM hallucination: structure is the document's own
-- Powered by NetworkX with disk JSON serialization and Cypher/Neo4j export readiness
+- Powered by NetworkX when installed, with a built-in zero-dependency _MiniDiGraph fallback
 """
 from __future__ import annotations
 
@@ -15,7 +15,10 @@ import re
 from pathlib import Path
 from typing import Any, Sequence
 
-import networkx as nx
+try:
+    import networkx as nx
+except ImportError:
+    nx = None  # type: ignore
 
 from bl_pipeline.rag.structured_chunker import StructuredChunk
 try:
@@ -23,17 +26,89 @@ try:
 except ImportError:
     HierarchicalDocumentTree, HierarchicalNode = None, None  # type: ignore
 
+
+class _MiniDiGraph:
+    """Lightweight directed graph compatible with the NetworkX DiGraph subset used by DocumentStructureGraph."""
+
+    def __init__(self):
+        self.nodes: dict[str, dict[str, Any]] = {}
+        self._adj: dict[str, dict[str, dict[str, Any]]] = {}
+        self._pred: dict[str, dict[str, dict[str, Any]]] = {}
+
+    def add_node(self, node_for_adding: str, **attrs: Any) -> None:
+        if node_for_adding not in self.nodes:
+            self.nodes[node_for_adding] = {}
+            self._adj.setdefault(node_for_adding, {})
+            self._pred.setdefault(node_for_adding, {})
+        self.nodes[node_for_adding].update(attrs)
+
+    def __contains__(self, node_id: str) -> bool:
+        return node_id in self.nodes
+
+    def has_node(self, node_id: str) -> bool:
+        return node_id in self.nodes
+
+    def add_edge(self, u: str, v: str, **attrs: Any) -> None:
+        if u not in self.nodes:
+            self.add_node(u)
+        if v not in self.nodes:
+            self.add_node(v)
+        edge_data = dict(self._adj[u].get(v, {}))
+        edge_data.update(attrs)
+        self._adj[u][v] = edge_data
+        self._pred[v][u] = edge_data
+
+    def predecessors(self, n: str) -> list[str]:
+        return list(self._pred.get(n, {}).keys())
+
+    def successors(self, n: str) -> list[str]:
+        return list(self._adj.get(n, {}).keys())
+
+    def in_edges(self, n: str, data: bool = False) -> list[Any]:
+        if data:
+            return [(u, n, d) for u, d in self._pred.get(n, {}).items()]
+        return [(u, n) for u in self._pred.get(n, {})]
+
+    def out_edges(self, n: str, data: bool = False) -> list[Any]:
+        if data:
+            return [(n, v, d) for v, d in self._adj.get(n, {}).items()]
+        return [(n, v) for v in self._adj.get(n, {})]
+
+    def to_node_link_data(self) -> dict[str, Any]:
+        nodes_list = [{"id": nid, **attrs} for nid, attrs in self.nodes.items()]
+        edges_list = [
+            {"source": u, "target": v, **attrs}
+            for u, nbrs in self._adj.items()
+            for v, attrs in nbrs.items()
+        ]
+        return {"directed": True, "multigraph": False, "graph": {}, "nodes": nodes_list, "edges": edges_list}
+
+    @classmethod
+    def from_node_link_data(cls, data: dict[str, Any]) -> _MiniDiGraph:
+        g = cls()
+        for n in data.get("nodes", []):
+            nd = dict(n)
+            nid = nd.pop("id")
+            g.add_node(nid, **nd)
+        for e in data.get("edges", data.get("links", [])):
+            ed = dict(e)
+            u = ed.pop("source")
+            v = ed.pop("target")
+            g.add_edge(u, v, **ed)
+        return g
+
+
 # Cross-reference regexes matching inline paper text citations
 _EQ_XREF_RX = re.compile(
-    r"(?:(?:Eq(?:uation|\.)?|formula)\s*\(?\s*([0-9]+(?:\.[0-9]+)*[a-z]?)\s*\)?)",
+    r"(?:(?:Eq(?:uation|s|\.)?|formula)\s*\(?\s*([0-9]+(?:\.[0-9]+)*[a-z]?)\s*\)?)",
     re.IGNORECASE,
 )
 _FIG_XREF_RX = re.compile(
-    r"(?:Fig(?:ure|\.)?\s*([0-9]+(?:\.[0-9]+)*[a-z]?))",
+    r"(?:Fig(?:ure|s|\.)?\s*([0-9]+(?:\.[0-9]+)*[a-z]?))",
     re.IGNORECASE,
 )
 _TAB_XREF_RX = re.compile(
-    r"(?:Tab(?:le|\.)?\s*([0-9]+(?:\.[0-9]+)*[a-z]?))",
+    r"(?:Tab(?:le|s|\.)?\s*([0-9]+(?:\.[0-9]+)*[a-z]?))",
     re.IGNORECASE,
 )
 _PAPER_CIT_RX = re.compile(
@@ -45,7 +120,7 @@ class DocumentStructureGraph:
     """Deterministic document structure graph holding sections, chunks, cross-references, and citations."""
 
     def __init__(self):
-        self.g = nx.DiGraph()
+        self.g = nx.DiGraph() if nx is not None else _MiniDiGraph()
 
     def add_paper(self, paper_id: str, metadata: dict[str, Any] | None = None) -> None:
         """Register a paper node."""
@@ -209,6 +284,22 @@ class DocumentStructureGraph:
                 chunk_ids.append(self.g.nodes[p].get("chunk_id") or self.g.nodes[p].get("node_id"))
         return chunk_ids
 
+    def get_co_referencing_chunks(self, chunk_id: str) -> list[str]:
+        """Return all chunk IDs in the same paper that reference any of the same Eq./Fig./Table anchors."""
+        node_id = f"chunk:{chunk_id}"
+        if not self.g.has_node(node_id):
+            return []
+        co_chunks: list[str] = []
+        for target in self.g.successors(node_id):
+            ntype = self.g.nodes[target].get("node_type")
+            if ntype in ("equation", "figure", "table"):
+                for pred in self.g.predecessors(target):
+                    if pred != node_id and self.g.nodes[pred].get("node_type") == "chunk":
+                        cid = self.g.nodes[pred].get("chunk_id")
+                        if cid and cid not in co_chunks:
+                            co_chunks.append(cid)
+        return co_chunks
+
     def add_hierarchical_tree(self, tree: Any) -> None:
         """Register a complete HierarchicalDocumentTree into the structure graph."""
         if tree is None:
@@ -242,7 +333,7 @@ class DocumentStructureGraph:
             g_node_id = f"hnode:{node_id}"
 
             # Link to parent
-            if node.parent_id and f"hnode:{node.parent_id}" in self.g:
+            if node.parent_id and f"hnode:{node.parent_id}" in self.g.nodes:
                 parent_g_id = f"hnode:{node.parent_id}"
                 self.g.add_edge(parent_g_id, g_node_id, relation="parent_of")
                 self.g.add_edge(g_node_id, parent_g_id, relation="child_of")
@@ -250,7 +341,7 @@ class DocumentStructureGraph:
                 self.g.add_edge(paper_node_id, g_node_id, relation="contains")
 
             # Link sequential siblings in linear reading order
-            if node.sibling_next and f"hnode:{node.sibling_next}" in self.g:
+            if node.sibling_next and f"hnode:{node.sibling_next}" in self.g.nodes:
                 next_g_id = f"hnode:{node.sibling_next}"
                 self.g.add_edge(g_node_id, next_g_id, relation="next_sibling")
                 self.g.add_edge(next_g_id, g_node_id, relation="prev_sibling")
@@ -336,10 +427,13 @@ class DocumentStructureGraph:
         """Save graph to JSON node-link format."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            data = nx.node_link_data(self.g, edges="edges")
-        except TypeError:
-            data = nx.node_link_data(self.g)
+        if nx is not None and isinstance(self.g, nx.DiGraph):
+            try:
+                data = nx.node_link_data(self.g, edges="edges")
+            except TypeError:
+                data = nx.node_link_data(self.g)
+        else:
+            data = self.g.to_node_link_data()
         path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def load_from_file(self, path: str | Path) -> None:
@@ -348,7 +442,10 @@ class DocumentStructureGraph:
         if not path.exists():
             return
         data = json.loads(path.read_text(encoding="utf-8"))
-        try:
-            self.g = nx.node_link_graph(data, edges="edges")
-        except TypeError:
-            self.g = nx.node_link_graph(data)
+        if nx is not None:
+            try:
+                self.g = nx.node_link_graph(data, edges="edges")
+            except TypeError:
+                self.g = nx.node_link_graph(data)
+        else:
+            self.g = _MiniDiGraph.from_node_link_data(data)

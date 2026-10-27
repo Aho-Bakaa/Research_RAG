@@ -15,7 +15,10 @@ from pathlib import Path
 import re
 from typing import Any, Sequence
 
-import fitz
+try:
+    import fitz
+except ImportError:
+    fitz = None  # type: ignore
 
 from bl_pipeline.rag.parsers.cell_dissector import TableDissector
 from bl_pipeline.rag.parsers.figure_analyzer import FigureAnalyzer, VisionBackend

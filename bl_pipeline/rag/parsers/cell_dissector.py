@@ -11,7 +11,10 @@ from __future__ import annotations
 import re
 from typing import Any, Sequence
 
-import fitz
+try:
+    import fitz
+except ImportError:
+    fitz = None  # type: ignore
 
 from bl_pipeline.rag.parsers.scientific_normalizer import normalize_scientific_text
 from bl_pipeline.rag.schema import (

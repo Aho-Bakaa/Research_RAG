@@ -39,7 +39,10 @@ import base64
 from pathlib import Path
 from typing import Any
 
-import fitz  # PyMuPDF
+try:
+    import fitz  # PyMuPDF
+except ImportError:
+    fitz = None  # type: ignore
 
 from bl_pipeline.shared.llm_router import llm
 

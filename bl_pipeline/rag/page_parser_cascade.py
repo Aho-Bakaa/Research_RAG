@@ -34,7 +34,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-import fitz  # PyMuPDF
+try:
+    import fitz  # PyMuPDF
+except ImportError:
+    fitz = None  # type: ignore
 from openai import OpenAI
 
 from bl_pipeline.rag.vlm_page_parser import render_page_to_png

@@ -12,7 +12,10 @@ import math
 from pathlib import Path
 from typing import Any, Sequence
 
-import fitz
+try:
+    import fitz
+except ImportError:
+    fitz = None  # type: ignore
 
 from bl_pipeline.rag.schema import PageMode, PageTriageResult
 
