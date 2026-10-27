@@ -1,46 +1,28 @@
 """structured_chunker.py — Structure-preserving child-parent multimodal chunker.
 
-Implements section 4 of RAG_ARCHITECTURE.md:
+Implements section 4 of RAG_ARCHITECTURE.md plus QASPER encoder-budget safeguards:
 1. Atomic tables with repeated headers if split across row boundaries.
 2. Equations bundled with symbol definitions, units, and defining paragraph.
-3. Figure chunks bundling caption, surrounding paragraphs, and VLM description context.
+3. Figure chunks bundling caption, surrounding paragraphs, and VLM description context
+   (without bleeding adjacent float captions into pre-parsed QASPER figure/table items).
 4. Small-to-big parent-child linking: child chunks link to a section-level parent chunk.
+5. Token-aware sub-segmentation for overlong encoder inputs (> max_encoder_tokens)
+   that preserves exact source_evidence attribution and full_source_text for whole-unit packing.
 """
 from __future__ import annotations
 
 import re
 import uuid
 from dataclasses import asdict, dataclass, field
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
+from bl_pipeline.rag.config import default_subword_token_counter
 from bl_pipeline.rag.schema import CanonicalFigure, CanonicalTable, DocumentElement, ElementType
 
 
 @dataclass
 class StructuredChunk:
-    """A semantic, structure-preserving chunk ready for indexing in Qdrant and Neo4j.
-
-    Attributes
-    ----------
-    chunk_id : str
-        Unique identifier.
-    parent_id : str | None
-        UUID of the enclosing section-level parent chunk (enables small-to-big retrieval).
-    paper_id : str
-        Source paper identifier.
-    page : int
-        Primary page number.
-    section_path : str
-        Hierarchical heading path (e.g. "3. Experimental Results").
-    heading_level : int
-        Depth in heading tree.
-    element_type : str
-        'paragraph', 'table', 'figure', 'equation', or 'parent'.
-    content : str
-        The textual or serialized representation for embedding and retrieval.
-    metadata : dict[str, Any]
-        Rich metadata including bbox, reading_order, equation_ref, figure_ref, table_no, etc.
-    """
+    """A semantic, structure-preserving chunk ready for indexing in Qdrant, structure graph, or ScientificRAG."""
     chunk_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     parent_id: str | None = None
     paper_id: str = ""
@@ -67,6 +49,7 @@ RUNNING_HEADER_RX = re.compile(
     r"(?:[A-Za-z\s]+(?:Journal|Transactions|AIAA|ASME|Elsevier|Springer|Conference)\b.*))\s*$",
     re.IGNORECASE,
 )
+SENTENCE_SPLIT_RX = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9(\[\"])")
 
 
 def is_noise_fragment(text: str, bbox: list[float] | None = None, page_height: float = 792.0) -> bool:
@@ -97,7 +80,9 @@ def is_noise_fragment(text: str, bbox: list[float] | None = None, page_height: f
 
 
 class StructurePreservingChunker:
-    """Chunker that converts a stream of DocumentElements into StructuredChunks with micro-chunk merging."""
+    """Chunker that converts a stream of DocumentElements into StructuredChunks with micro-chunk merging
+    and token-aware encoder segmentation.
+    """
 
     def __init__(
         self,
@@ -105,11 +90,54 @@ class StructurePreservingChunker:
         max_paragraph_chars: int = 1500,
         max_table_rows_per_chunk: int = 25,
         max_paragraph_words: int = 400,
+        max_encoder_tokens: int | None = None,
+        token_counter: Callable[[str], int] | None = None,
     ):
         self.min_paragraph_chars = min_paragraph_chars
         self.max_paragraph_chars = max_paragraph_chars
         self.max_table_rows_per_chunk = max_table_rows_per_chunk
         self.max_paragraph_words = max_paragraph_words
+        self.max_encoder_tokens = max_encoder_tokens
+        self.token_counter = token_counter or default_subword_token_counter
+
+    def _segment_overlong_text(self, text: str, section_path: str) -> list[str]:
+        """Split a single overlong paragraph along sentence/clause boundaries if max_encoder_tokens is set."""
+        if not self.max_encoder_tokens:
+            return [text]
+        header_overhead = self.token_counter(f"Section: {section_path}\n") + 4
+        budget = max(64, self.max_encoder_tokens - header_overhead)
+        if self.token_counter(text) <= budget:
+            return [text]
+
+        sentences = [s.strip() for s in SENTENCE_SPLIT_RX.split(text.strip()) if s.strip()]
+        if len(sentences) <= 1:
+            # Fallback to word-boundary windows if paragraph has no sentence breaks
+            words = text.split()
+            segments: list[str] = []
+            curr_words: list[str] = []
+            for w in words:
+                candidate = " ".join(curr_words + [w])
+                if curr_words and self.token_counter(candidate) > budget:
+                    segments.append(" ".join(curr_words))
+                    curr_words = [w]
+                else:
+                    curr_words.append(w)
+            if curr_words:
+                segments.append(" ".join(curr_words))
+            return segments or [text]
+
+        segments = []
+        curr_sents: list[str] = []
+        for s in sentences:
+            candidate = " ".join(curr_sents + [s])
+            if curr_sents and self.token_counter(candidate) > budget:
+                segments.append(" ".join(curr_sents))
+                curr_sents = [s]
+            else:
+                curr_sents.append(s)
+        if curr_sents:
+            segments.append(" ".join(curr_sents))
+        return segments or [text]
 
     def chunk_elements(
         self,
@@ -120,19 +148,20 @@ class StructurePreservingChunker:
         if not elements:
             return []
 
-        paper_id = paper_id or elements[0].paper_id or "unknown_paper"
+        default_paper_id = paper_id or elements[0].paper_id or "unknown_paper"
         chunks: list[StructuredChunk] = []
 
-        # 1. Group elements by section_path
-        sections: dict[str, list[DocumentElement]] = {}
+        # 1. Group elements by (paper_id, section_path) so multi-paper streams never overwrite paper_id
+        sections: dict[tuple[str, str], list[DocumentElement]] = {}
         for el in elements:
             if getattr(el, "suppressed", False):
                 continue
+            el_pid = paper_id or el.paper_id or default_paper_id
             sec = el.section_path or "Root"
-            sections.setdefault(sec, []).append(el)
+            sections.setdefault((el_pid, sec), []).append(el)
 
         # 2. Process each section: generate Parent chunk + merged Child chunks
-        for section_path, sec_elements in sections.items():
+        for (paper_id, section_path), sec_elements in sections.items():
             first_el = sec_elements[0]
             heading_level = first_el.heading_level
 
@@ -181,15 +210,14 @@ class StructurePreservingChunker:
                 else:
                     union_bbox = first.bbox
 
-                p_chunk = StructuredChunk(
-                    parent_id=parent_chunk_id,
-                    paper_id=paper_id,
-                    page=first.page,
-                    section_path=section_path,
-                    heading_level=heading_level,
-                    element_type="paragraph",
-                    content=merged_text,
-                    metadata={
+                source_ev = list(dict.fromkeys(
+                    key for e in acc_elements
+                    for key in (e.metadata or {}).get("source_evidence", [e.text])
+                ))
+
+                sub_segments = self._segment_overlong_text(merged_text, section_path)
+                for seg_idx, seg_text in enumerate(sub_segments):
+                    meta: dict[str, Any] = {
                         "bbox": union_bbox,
                         "all_bboxes": [e.bbox for e in acc_elements],
                         "reading_order": first.reading_order,
@@ -197,14 +225,25 @@ class StructurePreservingChunker:
                         "start_page": first.page,
                         "end_page": last.page,
                         "element_count": len(acc_elements),
-                        "source_evidence": list(dict.fromkeys(
-                            key for e in acc_elements
-                            for key in e.metadata.get("source_evidence", [e.text])
-                        )),
+                        "source_evidence": source_ev,
                         "confidence": first.confidence.to_dict() if first.confidence else {},
-                    },
-                )
-                chunks.append(p_chunk)
+                    }
+                    if len(sub_segments) > 1:
+                        meta["full_source_text"] = merged_text
+                        meta["segment_index"] = seg_idx
+                        meta["segment_count"] = len(sub_segments)
+
+                    p_chunk = StructuredChunk(
+                        parent_id=parent_chunk_id,
+                        paper_id=paper_id,
+                        page=first.page,
+                        section_path=section_path,
+                        heading_level=heading_level,
+                        element_type="paragraph",
+                        content=seg_text,
+                        metadata=meta,
+                    )
+                    chunks.append(p_chunk)
                 acc_elements = []
 
             for idx, el in enumerate(sec_elements):
@@ -248,8 +287,13 @@ class StructurePreservingChunker:
 
                 elif el.element_type in (ElementType.CAPTION.value, ElementType.FIGURE.value):
                     _flush_accumulator()
-                    prev_p = sec_elements[idx - 1].text[-250:] if idx > 0 and sec_elements[idx - 1].element_type == ElementType.PARAGRAPH.value else ""
-                    next_p = sec_elements[idx + 1].text[:250] if idx + 1 < len(sec_elements) and sec_elements[idx + 1].element_type == ElementType.PARAGRAPH.value else ""
+                    is_preparsed = (el.metadata or {}).get("input_format") == "qasper_preparsed"
+                    if is_preparsed:
+                        prev_p = ""
+                        next_p = ""
+                    else:
+                        prev_p = sec_elements[idx - 1].text[-250:] if idx > 0 and sec_elements[idx - 1].element_type == ElementType.PARAGRAPH.value else ""
+                        next_p = sec_elements[idx + 1].text[:250] if idx + 1 < len(sec_elements) and sec_elements[idx + 1].element_type == ElementType.PARAGRAPH.value else ""
                     fig_chunk = self._chunk_figure(el, prev_p, next_p, parent_chunk_id, paper_id)
                     chunks.append(fig_chunk)
 
@@ -272,11 +316,18 @@ class StructurePreservingChunker:
                     chunks.append(code_chunk)
 
                 elif el.element_type == ElementType.PARAGRAPH.value:
-                    if not el.metadata.get("source_evidence") and is_noise_fragment(el.text, el.bbox):
+                    if not (el.metadata or {}).get("source_evidence") and is_noise_fragment(el.text, el.bbox):
                         continue
 
                     acc_len = sum(len(e.text) for e in acc_elements)
-                    if (acc_len + len(el.text) > self.max_paragraph_chars) and (acc_len >= self.min_paragraph_chars):
+                    would_exceed_chars = (acc_len + len(el.text) > self.max_paragraph_chars) and (acc_len >= self.min_paragraph_chars)
+                    would_exceed_tokens = False
+                    if self.max_encoder_tokens and acc_elements:
+                        cand_merged = "\n\n".join([e.text for e in acc_elements] + [el.text])
+                        header_overhead = self.token_counter(f"Section: {section_path}\n") + 4
+                        would_exceed_tokens = self.token_counter(cand_merged) > (self.max_encoder_tokens - header_overhead)
+
+                    if would_exceed_chars or would_exceed_tokens:
                         _flush_accumulator()
 
                     acc_elements.append(el)
@@ -295,8 +346,9 @@ class StructurePreservingChunker:
         """Atomic table chunking: repeat headers if table rows exceed threshold."""
         tbl_content = el.text
         tbl_meta = {
-            "source_evidence": el.metadata.get("source_evidence", [el.text]),
+            "source_evidence": (el.metadata or {}).get("source_evidence", [el.text]),
             "table_structure": el.table_structure,
+            "table_ref": (el.metadata or {}).get("table_ref"),
             "bbox": el.bbox,
             "reading_order": el.reading_order,
             "confidence": el.confidence.to_dict() if el.confidence else {},
@@ -361,7 +413,7 @@ class StructurePreservingChunker:
         parts = []
         if prev_p:
             parts.append(f"Context before:\n{prev_p[:300]}")
-        
+
         eq_header = f"Equation {el.equation_ref}:" if el.equation_ref else "Equation:"
         parts.append(f"{eq_header}\n```latex\n{el.text}\n```")
 
@@ -379,7 +431,7 @@ class StructurePreservingChunker:
             content=content,
             metadata={
                 "equation_ref": el.equation_ref,
-                "source_evidence": el.metadata.get("source_evidence", [el.text]),
+                "source_evidence": (el.metadata or {}).get("source_evidence", [el.text]),
                 "raw_formula": el.text,
                 "bbox": el.bbox,
                 "reading_order": el.reading_order,
@@ -398,7 +450,7 @@ class StructurePreservingChunker:
     ) -> StructuredChunk:
         """Figure chunking: bundles caption, VLM description anchor, and context."""
         parts = []
-        fig_ref = el.figure_ref or "Figure"
+        fig_ref = el.figure_ref or (el.metadata or {}).get("table_ref") or "Figure"
         parts.append(f"[{fig_ref}]")
         if el.caption or el.text:
             parts.append(f"Caption: {el.caption or el.text}")
@@ -409,8 +461,10 @@ class StructurePreservingChunker:
 
         content = "\n\n".join(parts)
         fig_meta = {
-            "source_evidence": el.metadata.get("source_evidence", [el.text]),
+            "source_evidence": (el.metadata or {}).get("source_evidence", [el.text]),
             "figure_ref": el.figure_ref,
+            "table_ref": (el.metadata or {}).get("table_ref"),
+            "input_format": (el.metadata or {}).get("input_format"),
             "caption": el.caption or el.text,
             "bbox": el.bbox,
             "reading_order": el.reading_order,

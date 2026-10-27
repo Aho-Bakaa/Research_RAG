@@ -10,9 +10,9 @@ rich section-level parent context:
 from __future__ import annotations
 
 import logging
-from typing import Any, Sequence
-from qdrant_client import QdrantClient
+from typing import Any, Callable, Sequence
 
+from bl_pipeline.rag.config import default_subword_token_counter
 from bl_pipeline.rag.token_budgeter import RetrievedFocalItem, SemanticTokenBudgeter
 
 logger = logging.getLogger(__name__)
@@ -23,15 +23,21 @@ class ParentChildRetriever:
 
     def __init__(
         self,
-        qdrant_client: QdrantClient,
+        qdrant_client: Any = None,
         parent_collection: str = "parent",
         token_budget: int = 4500,
+        token_counter: Callable[[str], int] | None = None,
     ):
         self.client = qdrant_client
         self.parent_collection = parent_collection
         self.parent_cache: dict[str, dict[str, Any]] = {}
-        self.budgeter = SemanticTokenBudgeter(total_token_budget=token_budget)
-        self._load_cache()
+        self.token_counter = token_counter or default_subword_token_counter
+        self.budgeter = SemanticTokenBudgeter(
+            total_token_budget=token_budget,
+            token_counter=self.token_counter,
+        )
+        if self.client is not None:
+            self._load_cache()
 
     def _load_cache(self) -> None:
         """Preload all parent sections into memory for zero-latency lookups."""
@@ -52,6 +58,27 @@ class ParentChildRetriever:
         except Exception as e:
             logger.error(f"Failed to load parent cache: {e}")
 
+    def register_parents(self, parents: dict[str, Any] | Sequence[Any]) -> None:
+        """Register parent chunks directly from in-memory StructuredChunk objects or dicts."""
+        items = parents.values() if isinstance(parents, dict) else parents
+        for p in items:
+            if isinstance(p, dict):
+                cid = str(p.get("chunk_id") or p.get("id", ""))
+                if cid:
+                    self.parent_cache[cid] = p
+            else:
+                cid = str(getattr(p, "chunk_id", ""))
+                if cid:
+                    self.parent_cache[cid] = {
+                        "chunk_id": cid,
+                        "paper_id": getattr(p, "paper_id", ""),
+                        "section_path": getattr(p, "section_path", ""),
+                        "page": getattr(p, "page", 1),
+                        "element_type": getattr(p, "element_type", "parent"),
+                        "content": getattr(p, "content", ""),
+                        **(getattr(p, "metadata", {}) or {}),
+                    }
+
     def get_parent_payload(self, parent_id: str | None) -> dict[str, Any] | None:
         """Retrieve cached parent payload by parent UUID."""
         if not parent_id:
@@ -64,7 +91,7 @@ class ParentChildRetriever:
         This prevents the cross-encoder from penalizing short (40-80 char) formula fragments
         or parameter statements while maintaining focus on the primary child match.
         """
-        p_id = child.get("payload", {}).get("parent_id")
+        p_id = child.get("payload", {}).get("parent_id") or child.get("parent_id")
         child_text = child.get("content", "").strip()
         if p_id and p_id in self.parent_cache:
             parent = self.parent_cache[p_id]
@@ -87,7 +114,7 @@ class ParentChildRetriever:
         expanded_contexts: list[dict[str, Any]] = []
 
         for cand in child_candidates:
-            p_id = cand.get("payload", {}).get("parent_id")
+            p_id = cand.get("payload", {}).get("parent_id") or cand.get("parent_id")
             if not p_id or p_id not in self.parent_cache:
                 # Fallback: if parent not in cache, preserve child candidate directly
                 expanded_contexts.append(cand)
@@ -107,10 +134,10 @@ class ParentChildRetriever:
 
             seen_parents.add(p_id)
             parent = self.parent_cache[p_id]
-            
+
             child_content = cand.get("content", "").strip()
             parent_content = parent.get("content", "").strip()
-            
+
             merged_context = {
                 "chunk_id": p_id,
                 "child_chunk_id": cand.get("chunk_id", ""),
@@ -153,6 +180,7 @@ class ParentChildRetriever:
                     parent_section_text=ctx.get("parent_content", ""),
                     cross_reference_texts=ctx.get("cross_reference_texts", []),
                     sibling_texts=ctx.get("sibling_texts", []),
+                    dependency_texts=ctx.get("dependency_texts", []),
                     metadata=payload,
                 )
             )
