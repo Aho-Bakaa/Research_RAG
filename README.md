@@ -10,7 +10,7 @@ What makes it different from a plain chunk-and-embed RAG:
 - **Deterministic structure graph.** Section containment, equation/figure/table cross-references and paper-to-paper citations, built without any LLM at index time.
 - **Hybrid retrieval.** Full-corpus BM25 plus dense search, fused with RRF, reranked by a cross-encoder with a score threshold that doubles as an out-of-domain refusal gate, then expanded from child hits to their parent sections (small-to-big).
 
-> **Status in one line:** the parse → chunk → index → retrieve → rerank → expand path is implemented and benchmarked. Several designed components (MMR, query router, CRAG gate, episodic memory, the 6-stage Docling router) are implemented and unit-tested but **not yet part of the benchmarked path**. Neo4j and bibliography parsing are **not implemented**. 
+> **Status in one line:** the parse → chunk → index → retrieve → rerank → expand path is implemented and benchmarked. The Docling-based parsing stage (`scripts/ingest_pdfs.py`, `parsers/router.py`) and the retrieval options `query_routing`, `dedup_pool`, `parent_rrf_weight`, payload `filters` and the Qdrant-backed dense search (`ScientificRAG(store=...)`) are now wired in, **all off by default** so benchmark numbers are unchanged; none has been ablated yet. MMR, the CRAG gate and episodic memory remain unwired. Neo4j and bibliography parsing are **not implemented**.
 
 ---
 
@@ -199,22 +199,10 @@ Relevance grades (0–3) come from `grade_chunk_relevance`: paper-name match plu
 ## Tests
 
 ```bash
-python -m pytest bl_pipeline -q
+python -m pytest tests -q
 ```
 
-The suite (55 tests) runs on CPU with no API keys. Files covering this stack:
-
-```
-bl_pipeline/agent1_fresh/tests/test_schema_and_parser.py
-bl_pipeline/agent1_fresh/tests/test_chunker_and_dedup.py
-bl_pipeline/agent1_fresh/tests/test_qdrant_store.py
-bl_pipeline/agent1_fresh/tests/test_structure_graph.py
-bl_pipeline/agent1_fresh/tests/test_hybrid_and_reranker.py
-bl_pipeline/agent1_fresh/tests/test_retrieval_pipeline_v2.py
-bl_pipeline/agent1_fresh/tests/test_episodic_memory.py
-```
-
-Other tests in that folder cover the inherited agent (see below), so a full run also needs its dependencies (`anthropic`, `chromadb`, `rank_bm25`, `scipy`, `sympy`, `pyyaml`, `python-dotenv`, `matplotlib`).
+The suite (about 170 tests, roughly 8 minutes because some tests run Docling on real PDFs) runs on CPU with no API keys. `tests/rag/` covers parsing (`test_parser_stage.py`, `test_scientific_document_router.py`, `test_docling_parser.py`), the Qdrant store, chunker, structure graph, hybrid/reranker and retrieval wiring (`test_retrieval_wiring.py`). Set `HF_HUB_OFFLINE=1` when the models are cached.
 
 ---
 
@@ -243,16 +231,16 @@ glyph_map.json                per-font glyph overrides
 docs/RAG_ARCHITECTURE.md      design notes (design intent; the Status table above is authoritative)
 ```
 
-**Inherited code (not covered by this README).** `bl_pipeline/agent1_fresh/`, `rag/engine.py`, `rag/ingestion.py`, `rag/weighted_retriever.py` and related modules are the earlier Chroma-based agent this work was built on. It uses a different embedder and reranker and is **not connected** to the stack above.
+**Archived code.** The earlier Chroma-based six-agent pipeline (`agent1_fresh`), its shared helpers, the Chroma-era ingestion/retrieval modules and older VLM page parsers were moved to `archive/legacy_agent_and_chroma_stack/` (see its `MANIFEST.md`). See `CODEBASE_GUIDE.md` for the supported modules.
 
 ---
 
 ## Known limitations
 
 **Reproducibility**
-- The script that builds the Qdrant index from PDFs is not committed, and `QdrantMultiTrackStore.upsert_chunks` has no caller outside tests. The benchmark therefore needs an externally built index. The Quickstart shows the indexing flow component by component.
+- `scripts/ingest_pdfs.py` now produces certified element JSON from PDFs, and `ScientificRAG(store=QdrantMultiTrackStore(...))` upserts chunks into the Qdrant tracks. A persisted Qdrant index cannot yet be reloaded without re-embedding.
 - The benchmark prints two different index sizes (12,104 and 12,614 points). Confirm against the actual index.
-- Run the benchmark with `python -m ...`. Running `python bl_pipeline/rag/eval_benchmark.py` directly fails because `bl_pipeline/rag/collections.py` shadows the standard-library `collections` module.
+- Docling's formula enrichment (CodeFormulaV2) is not wired into the parsing stage; hard equations need a vision backend (`--vision_*` flags), otherwise they are flagged `needs_vision` rather than silently trusted.
 
 **Reading the benchmark numbers**
 - All 42 in-domain queries name the target paper's author or year, and BM25 adds a boost when query tokens match a `paper_id`. Results largely reflect "find the paper named in the query"; they are not yet a measure of open-ended discovery.
@@ -261,5 +249,5 @@ docs/RAG_ARCHITECTURE.md      design notes (design intent; the Status table abov
 - LLM-judge scores include fixed defaults: OOD refusals are scored 100/100, and a failed or unparsable judge call falls back to 85/80 or 90/75. The same model generates and judges answers.
 
 **Retrieval scope**
-- Only the `text` and `equation` tracks are queried. Table, figure and memory tracks are not part of the benchmarked path.
-- MMR, the query router, the CRAG gate and episodic memory are not applied in the benchmark.
+- The benchmarked path is the default configuration. Query routing, pool deduplication, parent-rank fusion, filters and the Qdrant-backed store are optional and unablated.
+- MMR, the CRAG gate and episodic memory are not applied in the benchmark.
