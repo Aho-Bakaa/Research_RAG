@@ -1,0 +1,108 @@
+# Domain pack: laminar-turbulent boundary-layer transition (bypass / FST-induced).
+# All domain knowledge used by the RAG system and the benchmark tooling lives here.
+name: boundary_layer_transition
+description: >
+  Boundary-layer transition literature: onset correlations, intermittency,
+  free-stream and grid turbulence, transition-sensitive RANS closures, and
+  hot-wire experiments.
+
+# Relative to this file.
+symbols: ../../symbol_normalization/canonical_symbols.yaml
+
+scope_terms:
+  - transition
+  - boundary layer
+  - boundary-layer
+  - turbulence intensity
+  - free-stream turbulence
+  - freestream turbulence
+  - intermittency
+  - re_theta
+  - momentum thickness
+  - bypass
+  - tollmien
+  - turbulent spot
+  - shape factor
+  - laminar
+  - grid turbulence
+
+# Opt-in completeness checks (RAGConfig.domain_checks). Patterns are
+# case-insensitive regular expressions.
+gap_rules:
+  - id: grid_turbulence_decay
+    query_patterns:
+      - '\b(grid|bar|mesh|biplane|solidity|d\s*=|m\s*=)\b'
+      - '\b(tu|turbulence\s+intensity|free[- ]stream\s+turbulence|fsti)\b'
+    evidence_pattern: '\b(decay|roach|comte[- ]bellot|corrsin|kurian|x\s*-\s*x0|x/d|x/m|power\s+law|streamwise\s+evolution)\b'
+    gap: Missing turbulence decay law (e.g. Roach 1987 or Kurian-Fransson 2009) for grid/bar configuration
+    rewrite: grid turbulence decay law Tu(x) Roach 1987 Kurian Fransson mesh bar diameter
+  - id: transition_onset
+    query_patterns:
+      - '\b(onset|transition|re_theta|x_t|xt)\b'
+    evidence_pattern: '\b(onset|re_theta|163|400|abu[- ]ghannam|mayle|fransson|dhawan|narasimha|langtry|menter|walters)\b'
+    gap: Missing transition onset correlation or model formulation
+    rewrite: boundary layer transition onset correlation Re_theta_t Abu-Ghannam Shaw Mayle
+
+# Benchmark question taxonomy. target_share values must sum to 1.
+question_types:
+  - id: factual_lookup
+    description: A single stated fact (facility, measured quantity, setup detail).
+    answer_kind: extractive
+    modality: text
+    target_share: 0.12
+  - id: numeric_value
+    description: A reported number with its unit or condition (e.g. onset Re_theta at a given Tu).
+    answer_kind: numeric
+    modality: mixed
+    target_share: 0.12
+    generation_hint: Ask for one quantity and state the condition it applies to; the answer must include the unit if one exists.
+  - id: correlation_equation
+    description: The functional form of a correlation, closure term or governing equation.
+    answer_kind: equation
+    modality: equation
+    target_share: 0.12
+    generation_hint: Describe the physical relation without quoting symbols verbatim from the evidence; the answer is the equation.
+  - id: applicability_conditions
+    description: Validity range, calibration band, assumptions or limitations of a correlation or model.
+    answer_kind: free_form
+    modality: text
+    target_share: 0.10
+  - id: table_lookup
+    description: A value or comparison that is only reported in a table.
+    answer_kind: numeric
+    modality: table
+    target_share: 0.08
+  - id: figure_trend
+    description: A trend or comparison read from a plot, supported by its caption and the discussing text.
+    answer_kind: free_form
+    modality: figure
+    target_share: 0.08
+  - id: method_procedure
+    description: How an experiment, simulation or model calibration was carried out.
+    answer_kind: free_form
+    modality: text
+    target_share: 0.08
+  - id: cross_paper_comparison
+    description: Compare what two or more papers report or assume about the same quantity.
+    answer_kind: free_form
+    modality: mixed
+    target_share: 0.10
+    min_evidence_spans: 2
+    min_papers: 2
+  - id: multi_step_reasoning
+    description: Combine two or more pieces of evidence (e.g. a decay law and an onset correlation) to derive a value.
+    answer_kind: numeric
+    modality: mixed
+    target_share: 0.08
+    min_evidence_spans: 2
+  - id: symbol_definition
+    description: What a symbol or notation means in a given paper (tests notation variance across papers).
+    answer_kind: extractive
+    modality: text
+    target_share: 0.04
+  - id: unanswerable
+    description: A plausible in-domain question whose answer is not in the corpus.
+    answer_kind: unanswerable
+    modality: text
+    target_share: 0.08
+    min_evidence_spans: 0

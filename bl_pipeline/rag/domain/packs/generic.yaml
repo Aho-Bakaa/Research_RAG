@@ -1,0 +1,67 @@
+# Domain pack: generic scientific literature. Copy this file to start a new domain.
+name: generic
+description: Domain-neutral defaults for scientific papers. No gap rules and no symbol dictionary.
+
+scope_terms: []
+gap_rules: []
+
+question_types:
+  - id: factual_lookup
+    description: A single stated fact.
+    answer_kind: extractive
+    modality: text
+    target_share: 0.15
+  - id: numeric_value
+    description: A reported number with its unit or condition.
+    answer_kind: numeric
+    modality: mixed
+    target_share: 0.12
+  - id: correlation_equation
+    description: The form of an equation, model or relation.
+    answer_kind: equation
+    modality: equation
+    target_share: 0.08
+  - id: applicability_conditions
+    description: Assumptions, validity range or limitations of a result or method.
+    answer_kind: free_form
+    modality: text
+    target_share: 0.08
+  - id: table_lookup
+    description: A value or comparison only reported in a table.
+    answer_kind: numeric
+    modality: table
+    target_share: 0.08
+  - id: figure_trend
+    description: A trend read from a figure, supported by its caption and the discussing text.
+    answer_kind: free_form
+    modality: figure
+    target_share: 0.08
+  - id: method_procedure
+    description: How an experiment, analysis or model was carried out.
+    answer_kind: free_form
+    modality: text
+    target_share: 0.10
+  - id: cross_paper_comparison
+    description: Compare what two or more papers report about the same thing.
+    answer_kind: free_form
+    modality: mixed
+    target_share: 0.10
+    min_evidence_spans: 2
+    min_papers: 2
+  - id: multi_step_reasoning
+    description: Combine two or more pieces of evidence to derive an answer.
+    answer_kind: numeric
+    modality: mixed
+    target_share: 0.07
+    min_evidence_spans: 2
+  - id: symbol_definition
+    description: What a symbol, acronym or term means in a given paper.
+    answer_kind: extractive
+    modality: text
+    target_share: 0.06
+  - id: unanswerable
+    description: A plausible in-domain question whose answer is not in the corpus.
+    answer_kind: unanswerable
+    modality: text
+    target_share: 0.08
+    min_evidence_spans: 0
