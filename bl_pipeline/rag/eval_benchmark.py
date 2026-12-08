@@ -188,7 +188,7 @@ class ScientificCorpusBM25:
 
     def search(self, query: str, top_n: int = 30, allow_author_boost: bool = True) -> list[dict[str, Any]]:
         clean_query = normalize_scientific_text(query)
-        query_tokens = tokenize_scientific_text(clean_query)
+        query_tokens = list(dict.fromkeys(tokenize_scientific_text(clean_query)))
         doc_scores: dict[int, float] = defaultdict(float)
         
         query_year = None

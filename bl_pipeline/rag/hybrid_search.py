@@ -100,9 +100,10 @@ def tokenize_scientific_text(text: str) -> list[str]:
     normalized = normalize_scientific_text(text)
     cleaned = unicodedata.normalize("NFKC", normalized).lower()
     raw_tokens = SCI_TOKEN_RX.findall(cleaned)
-    tokens: list[str] = []
+    res: list[str] = []
 
     for t in raw_tokens:
+        tokens: list[str] = []
         aliases = expand_token_aliases(t)
         for a in aliases:
             tokens.append(a)
@@ -117,16 +118,12 @@ def tokenize_scientific_text(text: str) -> list[str]:
                     for sub_a in expand_token_aliases(p):
                         tokens.append(sub_a)
 
-    # Filter single-character tokens: keep digits, Greek symbols, and whitelisted physical variables
-    res: list[str] = []
-    seen: set[str] = set()
-    for t in tokens:
-        if len(t) == 1:
-            if t not in GREEK_SET and not t.isdigit() and t not in WHITELIST_SINGLE_VARS:
-                continue
-        if t not in seen:
-            seen.add(t)
-            res.append(t)
+        # Deduplicate only the aliases of this one occurrence, so that BM25 still sees term frequency.
+        # Single characters are kept only for digits, Greek symbols and whitelisted physical variables.
+        res.extend(
+            a for a in dict.fromkeys(tokens)
+            if len(a) != 1 or a in GREEK_SET or a.isdigit() or a in WHITELIST_SINGLE_VARS
+        )
     return res
 
 
@@ -172,7 +169,7 @@ class SimpleBM25:
             token_counts = Counter(doc_tokens)
 
             score = 0.0
-            for token in query_tokens:
+            for token in dict.fromkeys(query_tokens):
                 if token not in idf_scores:
                     continue
                 tf = token_counts.get(token, 0)
