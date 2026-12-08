@@ -18,6 +18,7 @@ class GenerationResult:
     error_type: str | None = None
     attempts: int = 0
     usage: dict | None = None
+    status_code: int | None = None
 
 
 def clean_answer(text):
@@ -60,11 +61,13 @@ def make_client(provider):
     return OpenAI(api_key=os.environ[key],base_url=endpoint,timeout=60,max_retries=0)
 
 
-def generate(client,model,prompt,max_tokens=512,max_attempts=5,sleep=time.sleep):
+def generate(client,model,prompt,max_tokens=512,max_attempts=5,sleep=time.sleep,reasoning_effort=None,images=None):
+    """``images`` is an optional list of PNG byte strings sent with the prompt (OpenAI-compatible vision input)."""
     for attempt in range(1,max_attempts+1):
         try:
-            response=client.chat.completions.create(model=model,messages=[{'role':'user','content':prompt}],
-                                                    temperature=0,max_tokens=max_tokens)
+            options = {'reasoning_effort': reasoning_effort} if reasoning_effort is not None else {}
+            response=client.chat.completions.create(model=model,messages=[{'role':'user','content':_message_content(prompt,images)}],
+                                                    temperature=0,max_tokens=max_tokens, **options)
             if not getattr(response, 'choices', None):
                 return GenerationResult('invalid_output', requested_model=model, attempts=attempt)
             choice=response.choices[0]; raw=choice.message.content or ''; answer=clean_answer(raw)
@@ -79,7 +82,54 @@ def generate(client,model,prompt,max_tokens=512,max_attempts=5,sleep=time.sleep)
             code=getattr(exc,'status_code',None)
             transient=code in (408,429,500,502,503,504) or type(exc).__name__ in ('APITimeoutError','APIConnectionError','TimeoutError','ConnectionError')
             if not transient or attempt==max_attempts:
-                return GenerationResult('error',requested_model=model,error_type=type(exc).__name__,attempts=attempt)
+                return GenerationResult('error',requested_model=model,error_type=type(exc).__name__,attempts=attempt,status_code=code)
             delay = 15.0 * attempt if code == 429 else min(2**attempt, 30)
+            retry_after = _retry_after_seconds(exc)
+            if retry_after is not None:
+                delay = min(max(delay, retry_after), 120.0)
             sleep(delay)
     raise AssertionError('Unreachable')
+
+
+def _message_content(prompt, images):
+    if not images:
+        return prompt
+    import base64
+    parts = [{'type': 'text', 'text': prompt}]
+    for png in images:
+        parts.append({'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + base64.b64encode(png).decode('ascii')}})
+    return parts
+
+
+def _retry_after_seconds(exc):
+    """Seconds requested by a Retry-After header on a provider error, if any."""
+    headers = getattr(getattr(exc, 'response', None), 'headers', None)
+    try:
+        value = headers.get('retry-after') if headers is not None else None
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+class RateLimiter:
+    """Client-side pacing: at most ``rpm`` requests per rolling minute and ``min_interval`` seconds apart."""
+
+    def __init__(self, rpm=None, min_interval=0.0, clock=time.monotonic, sleep=time.sleep):
+        if rpm is not None and rpm <= 0:
+            raise ValueError('rpm must be positive')
+        self.rpm, self.min_interval = rpm, max(0.0, min_interval)
+        self.clock, self.sleep = clock, sleep
+        self.sent = []
+
+    def wait(self):
+        now = self.clock()
+        if self.sent and now - self.sent[-1] < self.min_interval:
+            self.sleep(self.min_interval - (now - self.sent[-1]))
+            now = self.clock()
+        if self.rpm is not None:
+            self.sent = [t for t in self.sent if now - t < 60.0]
+            if len(self.sent) >= self.rpm:
+                self.sleep(60.0 - (now - self.sent[0]))
+                now = self.clock()
+                self.sent = [t for t in self.sent if now - t < 60.0]
+        self.sent.append(now)
