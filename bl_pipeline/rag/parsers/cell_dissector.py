@@ -44,9 +44,10 @@ class CellSemanticClassifier:
 
         normalized = normalize_scientific_text(stripped)
 
-        # 1. Pure Numeric Check
-        if _NUMERIC_RX.match(normalized):
-            return CellContentType.NUMERIC, normalized, None
+        # 1. Pure Numeric Check (a typographic minus U+2212 or en dash before a number is a sign)
+        signed = re.sub(r"^[−–]\s?(?=\d)", "-", normalized)
+        if _NUMERIC_RX.match(signed):
+            return CellContentType.NUMERIC, signed, None
 
         # 2. Check for Mathematical Symbols & Relations
         has_symbols = any(sym in normalized for sym in _MATH_SYMBOLS) or any(c in normalized for c in "^_")
@@ -79,19 +80,76 @@ class CellSemanticClassifier:
         return CellContentType.TEXT, normalized, None
 
 
+# Characters that show a text extractor failed to decode a glyph: replacement char, private use, control chars,
+# and docling-parse's ".00XX"-style glyph codes.
+_UNDECODED_RX = re.compile(r"[�-\x00-\x08\x0b\x0c\x0e-\x1f]|(?<![\d])\.00[0-9A-F]{2}\b")
+_ALNUM_RX = re.compile(r"[^\W_]+")
+
+
+def _undecoded(text: str) -> int:
+    return len(_UNDECODED_RX.findall(text or ""))
+
+
+def prefer_text_layer(cell_text: str, layer_text: str) -> bool:
+    """Should a table cell use the PDF text layer read inside its box instead of the layout model's cell text?
+
+    The text layer is what the PDF itself says it prints (its ToUnicode map), so it wins whenever it is clean and
+    says the same words: the layout backend may decode a minus sign as U+FFFD or a bullet as the Symbol-font '∞'
+    while the letters and digits agree. It also wins when the cell text is undecodable and the layer is clean and
+    mostly agrees. It never wins when the layer is itself undecodable (custom-encoded fonts) or says other words
+    (the cell box caught a neighbour)."""
+    import difflib
+    layer, cell = (layer_text or "").strip(), (cell_text or "").strip()
+    if not layer or _undecoded(layer):
+        return False
+    if not cell:
+        return True
+    a, b = _ALNUM_RX.findall(cell.lower()), _ALNUM_RX.findall(layer.lower())
+    similarity = difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() if (a or b) else 1.0
+    if similarity >= 0.9 and layer != cell:
+        return True
+    return bool(_undecoded(cell)) and similarity >= 0.6
+
+
+def _to_top_left(bbox: Any, page: Any) -> list[float] | None:
+    """Docling bbox to fitz top-left page coordinates (None when it cannot be read)."""
+    try:
+        l, t, r, b = float(bbox.l), float(bbox.t), float(bbox.r), float(bbox.b)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if "BOTTOM" in str(getattr(bbox, "coord_origin", "")).upper() and page is not None:
+        height = float(page.rect.height)
+        t, b = height - t, height - b
+    return [min(l, r), min(t, b), max(l, r), max(t, b)]
+
+
+# Undecoded cells that the text layer repairs completely: a signed number, or a bulleted line of words.
+_SIMPLE_REPAIR_RX = re.compile(r"^(?:[-+−–±]?\s?\d[\d.,]*\s?%?|[•●▪]\s.*)$", re.DOTALL)
+
+
 class TableDissector:
     """Dissects Docling or raw table structures into rich CanonicalTable representations."""
 
     def __init__(self):
         self.classifier = CellSemanticClassifier()
 
+    @staticmethod
+    def _layer_text(words: list[Any], box: list[float], tol: float = 1.0) -> str:
+        """Words of the PDF text layer whose centre lies in ``box``, in the layer's own order."""
+        inside = [w for w in words
+                  if box[0] - tol <= (w[0] + w[2]) / 2 <= box[2] + tol and box[1] - tol <= (w[1] + w[3]) / 2 <= box[3] + tol]
+        return " ".join(w[4] for w in inside)
+
     def dissect_docling_table(
         self,
         table_item: Any,
         page: fitz.Page | None = None,
         caption: str | None = None,
+        use_text_layer: bool = True,
     ) -> CanonicalTable:
-        """Convert a Docling TableItem into a CanonicalTable with cell-level classifications."""
+        """Convert a Docling TableItem into a CanonicalTable with cell-level classifications. With a ``page`` that
+        has a text layer (digital, not OCR), each cell's text is cross-checked against the layer inside the cell box
+        (see ``prefer_text_layer``)."""
         data = getattr(table_item, "data", None)
         if not data:
             return CanonicalTable(bbox=[0.0, 0.0, 0.0, 0.0], num_rows=0, num_cols=0)
@@ -107,6 +165,14 @@ class TableDissector:
             tbl_bbox = [float(b.l), float(b.t), float(b.r), float(b.b)]
 
         canonical_cells: list[CanonicalTableCell] = []
+        words: list[Any] = []
+        if page is not None and use_text_layer and not getattr(page, "rotation", 0):  # rotated: boxes not aligned
+            try:
+                words = page.get_text("words")
+            except Exception:
+                words = []
+        self.last_text_layer_cells = 0
+        self.last_unrepaired_cells = 0    # undecodable cells the text layer did not simply repair
 
         for cell in table_cells:
             r_idx = getattr(cell, "start_row_offset_idx", 0)
@@ -117,9 +183,19 @@ class TableDissector:
             is_header = bool(getattr(cell, "column_header", False) or getattr(cell, "row_header", False))
 
             c_bbox = [0.0, 0.0, 0.0, 0.0]
+            was_undecoded, repaired = bool(_undecoded(raw_text)), False
             if hasattr(cell, "bbox") and cell.bbox:
-                cb = cell.bbox
-                c_bbox = [float(cb.l), float(cb.t), float(cb.r), float(cb.b)]
+                c_bbox = _to_top_left(cell.bbox, page) or c_bbox
+                if words and c_bbox[2] > c_bbox[0]:
+                    layer = self._layer_text(words, c_bbox)
+                    if prefer_text_layer(raw_text, layer):
+                        raw_text = layer
+                        self.last_text_layer_cells += 1
+                        repaired = bool(_SIMPLE_REPAIR_RX.match(layer.strip()))
+            if was_undecoded and not repaired:
+                # a mangled formula stays suspect even if the layer text is printable, so the table can still be
+                # re-read from its image
+                self.last_unrepaired_cells += 1
 
             # Classify Cell Content
             content_type, norm_text, math_latex = self.classifier.classify_cell(raw_text)

@@ -257,6 +257,10 @@ class LayoutAwareParser:
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
+        if fitz is None:
+
+            raise ImportError("PyMuPDF is required for PDF parsing/rendering; install pymupdf")
+
         doc = fitz.open(pdf_path)
         try:
             page = doc[page_num - 1]
@@ -274,6 +278,8 @@ class LayoutAwareParser:
         paper_id = paper_id or pdf_path.stem
 
         elements: list[DocumentElement] = []
+        if fitz is None:
+            raise ImportError("PyMuPDF is required for PDF parsing/rendering; install pymupdf")
         doc = fitz.open(pdf_path)
 
         current_section = "Root"

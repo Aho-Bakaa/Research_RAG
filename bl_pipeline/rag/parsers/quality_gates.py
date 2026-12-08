@@ -1,6 +1,6 @@
 """quality_gates.py — Multi-stage deterministic quality gates and cross-modal certification.
 
-Implements the certified 6-stage scientific document quality gates:
+The seven deterministic gates:
 1. LaTeXSyntaxGate: Delimiter balance, operator completeness, variable syntax.
 2. TableStructureGate: Rectangular matrix consistency, column alignment, numeric density.
 3. TextFidelityGate: Control characters, OCR punctuation noise, lexical entropy.
@@ -12,6 +12,7 @@ Implements the certified 6-stage scientific document quality gates:
 from __future__ import annotations
 
 import difflib
+from collections import Counter
 import math
 import re
 from dataclasses import dataclass, field
@@ -37,6 +38,8 @@ class LaTeXSyntaxGate:
     TRAILING_OP_RX = re.compile(r"(?:[+\-=/*\\]|\\times|\\cdot|\\div|\\pm|\\mp|\\to|\\le|\\ge)\s*$")
     INCOMPLETE_FRAC_RX = re.compile(r"\\frac\s*\{[^{}]*\}\s*$")
     GREEK_CHARS = set("αβγδεζηθικλμνξοπρστυφχψωΓΔΘΛΞΠΣΥΦΨΩ")
+    SPACED_VARIABLE_RX = re.compile(
+        r"R[˜~]\s*e\s*t|(?<![A-Za-z\\])R\s+e\s*_|(?<![A-Za-z\\])R\s*e\s+_|(?<![A-Za-z\\])T\s+u(?![A-Za-z])")
 
     def evaluate(self, formula_text: str) -> ValidationResult:
         stripped = formula_text.strip()
@@ -67,8 +70,9 @@ class LaTeXSyntaxGate:
         if self.INCOMPLETE_FRAC_RX.search(stripped):
             issues.append("Incomplete LaTeX fraction command (missing denominator)")
 
-        # 4. Spaced aerodynamic variable artifacts
-        if re.search(r"R[˜~]\s*e\s*t|R\s*e\s*_|\bT\s*u\b", stripped):
+        # 4. Spaced aerodynamic variable artifacts: only the garbled spacing forms ("R e _", "T u", "R~et").
+        # Valid LaTeX such as Re_{v} or Tu = 100\frac{...} must pass.
+        if self.SPACED_VARIABLE_RX.search(stripped):
             issues.append("Contains spaced aerodynamic variable artifacts")
 
         passed = len(issues) == 0
@@ -250,34 +254,125 @@ class GeometricCoverageGate:
 
 
 class ReadingOrderGate:
-    """Validates multi-column reading sequence and paragraph continuity."""
+    """Validates reading sequence: broken hyphenation plus a geometric column-order check.
 
-    def evaluate_reading_order(self, elements: Sequence[DocumentElement]) -> ValidationResult:
+    Geometric check: on each page, full-width elements (and ones straddling the midline, such as a centred figure
+    or a short line of single-column text) split the page into bands; inside a band the left column
+    must be read before the right column, each top to bottom. Every adjacent pair of body elements (in output order)
+    that steps backwards in that order counts as a violation. The gate reports the violation RATE (backward steps
+    over steps) and fails above ``MAX_VIOLATION_RATE`` as well as below the score threshold.
+    """
+
+    FULL_WIDTH_SHARE = 0.65
+    STRADDLE_SHARE = 0.07     # reaching this far past the midline on both sides: not an element of one column
+    MAX_VIOLATION_RATE = 0.05
+    BODY = (ElementType.PARAGRAPH.value, ElementType.HEADING.value, ElementType.EQUATION.value,
+            ElementType.TABLE.value, ElementType.FIGURE.value, ElementType.CAPTION.value)
+
+    @staticmethod
+    def has_box(e: DocumentElement) -> bool:
+        """True for a usable bbox: four numbers with positive extent (an all-zero box carries no position)."""
+        b = e.bbox
+        return bool(b) and len(b) == 4 and b[2] > b[0] and b[3] > b[1]
+
+    @classmethod
+    def _order_keys(cls, page_elements: Sequence[DocumentElement]) -> list[tuple[int, int, float]]:
+        """(band, column, y) per element with a usable box, in output order; bands advance after each full-width
+        element. Elements without a box are skipped (they neither start nor end a step)."""
+        boxed = [e for e in page_elements if cls.has_box(e)]
+        if not boxed:
+            return []
+        page_x0, page_x1 = min(e.bbox[0] for e in boxed), max(e.bbox[2] for e in boxed)
+        width, mid = max(page_x1 - page_x0, 1.0), (page_x0 + page_x1) / 2.0
+        reach = cls.STRADDLE_SHARE * width
+
+        def spans(e: DocumentElement) -> bool:
+            return ((e.bbox[2] - e.bbox[0]) / width >= cls.FULL_WIDTH_SHARE
+                    or (e.bbox[0] < mid - reach and e.bbox[2] > mid + reach))
+        full_y = sorted(e.bbox[1] for e in boxed if spans(e))
+        keys = []
+        for e in boxed:
+            x0, y0, x1, _ = e.bbox
+            is_full = spans(e)
+            above = sum(1 for fy in full_y if fy < y0 - 1e-6)
+            # column text sits in an even band, a full-width element in the odd band that closes it
+            band = 2 * above + (1 if is_full else 0)
+            column = 0 if (is_full or (x0 + x1) / 2.0 < mid) else 1
+            keys.append((band, column, y0))
+        return keys
+
+    @classmethod
+    def count_backwards(cls, page_elements: Sequence[DocumentElement]) -> tuple[int, int]:
+        """(steps, backward steps) over the body elements of one page, in the given order."""
+        keys = cls._order_keys([e for e in page_elements if not e.suppressed and e.element_type in cls.BODY])
+        steps = backwards = 0
+        for prev, cur in zip(keys, keys[1:]):
+            steps += 1
+            if (cur[0], cur[1]) < (prev[0], prev[1]) or (
+                    (cur[0], cur[1]) == (prev[0], prev[1]) and cur[2] < prev[2] - 2.0):
+                backwards += 1
+        return steps, backwards
+
+    @classmethod
+    def sort_page(cls, page_elements: Sequence[DocumentElement]) -> list[DocumentElement]:
+        """Geometric reading order of one page: full-width elements separate bands, then left column before right,
+        then top to bottom. Suppressed elements and elements without a box keep their slots."""
+        elements = list(page_elements)
+        slots = [i for i, e in enumerate(elements)
+                 if not e.suppressed and e.element_type in cls.BODY and cls.has_box(e)]
+        if len(slots) < 2:
+            return elements
+        keys = cls._order_keys([elements[i] for i in slots])
+        order = sorted(range(len(slots)), key=lambda k: (keys[k], elements[slots[k]].bbox[0]))
+        placed = [elements[slots[k]] for k in order]
+        for slot, el in zip(slots, placed):
+            elements[slot] = el
+        return elements
+
+    def evaluate_reading_order(self, elements: Sequence[DocumentElement],
+                               max_violation_rate: float | None = None) -> ValidationResult:
         issues: list[str] = []
         if len(elements) < 2:
-            return ValidationResult(gate_name="ReadingOrderGate", passed=True, score=1.0)
+            return ValidationResult(gate_name="ReadingOrderGate", passed=True, score=1.0,
+                                    metadata={"backwards_steps": 0, "steps": 0, "violation_rate": 0.0,
+                                              "split_hyphens": 0, "bad_pages": [], "page_stats": {}})
+        limit = self.MAX_VIOLATION_RATE if max_violation_rate is None else max_violation_rate
 
-        # Check paragraph continuity across consecutive elements on same page
         paragraphs = [e for e in elements if e.element_type == ElementType.PARAGRAPH.value and not e.suppressed]
-
         split_hyphens = 0
         for i in range(len(paragraphs) - 1):
             curr_text = paragraphs[i].text.strip()
             next_text = paragraphs[i + 1].text.strip()
-
-            # If current block ends with hyphen and next begins with lowercase -> split word across layout
             if curr_text.endswith("-") and next_text and next_text[0].islower():
                 split_hyphens += 1
-
         if split_hyphens > 3:
             issues.append(f"Detected {split_hyphens} broken hyphenated paragraphs across layout boundaries")
 
-        score = max(0.5, 1.0 - (split_hyphens * 0.1))
+        steps = backwards = 0
+        page_stats: dict[int, tuple[int, int]] = {}
+        for page in sorted({e.page for e in elements}):
+            page_steps, page_back = self.count_backwards([e for e in elements if e.page == page])
+            page_stats[page] = (page_steps, page_back)
+            steps += page_steps
+            backwards += page_back
+        violation_rate = backwards / steps if steps else 0.0
+        order_score = 1.0 - violation_rate
+        if order_score < 0.85:
+            issues.append(f"Geometric reading order: {backwards} of {steps} steps run against column order")
+        elif violation_rate > limit:
+            issues.append(f"Column-order violation rate {violation_rate:.1%} exceeds {limit:.0%} "
+                          f"({backwards} of {steps} steps)")
+
+        score = max(0.0, min(order_score, 1.0 - split_hyphens * 0.1))
+        bad_pages = [p for p, (_, back) in page_stats.items() if back > 0] if violation_rate > limit else []
         return ValidationResult(
             gate_name="ReadingOrderGate",
             passed=(len(issues) == 0),
             score=round(score, 2),
             issues=issues,
+            metadata={"backwards_steps": backwards, "steps": steps, "split_hyphens": split_hyphens,
+                      "violation_rate": round(violation_rate, 4), "bad_pages": bad_pages,
+                      "page_stats": page_stats},
         )
 
 
@@ -350,6 +445,71 @@ class CrossModalFidelityGate:
         )
 
 
+_LIGATURES = {"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl", "\ufb05": "ft",
+              "\ufb06": "st"}
+
+
+def coverage_tokens(text: str) -> list[str]:
+    """Lower-case alphanumeric tokens with ligatures expanded and end-of-line hyphenation joined."""
+    import unicodedata
+    text = text or ""
+    for lig, rep in _LIGATURES.items():
+        text = text.replace(lig, rep)
+    text = unicodedata.normalize("NFKC", text).lower()
+    text = re.sub(r"(\w)-\s+(\w)", r"\1\2", text)
+    return re.findall(r"[^\W_]+", text)
+
+
+class TextCoverageGate:
+    """Share of the PDF text layer's words that reached the parsed elements (digital pages only).
+
+    A word counts as covered when its token is present in the element text of its own page (paragraph, caption,
+    table, equation glyph text, suppressed headers all count; picture interiors are excluded because their labels
+    are not prose). It catches text that the layout model merged across columns or pages and the router then
+    clipped away.
+    """
+
+    MIN_COVERAGE = 0.97
+
+    def evaluate(self, pages: dict[int, Any], elements: Sequence[DocumentElement],
+                 min_coverage: float | None = None) -> dict[str, Any]:
+        limit = self.MIN_COVERAGE if min_coverage is None else min_coverage
+        ref_total = hit_total = 0
+        per_page: dict[int, float] = {}
+        missing: Counter = Counter()
+        for page_no, page in sorted(pages.items()):
+            on_page = [e for e in elements if e.page == page_no]
+            figure_boxes = [e.bbox for e in on_page
+                            if e.element_type == ElementType.FIGURE.value and e.bbox and len(e.bbox) == 4]
+            words = []
+            for w in page.get_text("words"):
+                cx, cy = (w[0] + w[2]) / 2.0, (w[1] + w[3]) / 2.0
+                if any(b[0] - 2 <= cx <= b[2] + 2 and b[1] - 2 <= cy <= b[3] + 2 for b in figure_boxes):
+                    continue
+                words.append(w[4])
+            ref = Counter(coverage_tokens(" ".join(words)))
+            if not ref:
+                continue
+            pool: Counter = Counter()
+            for e in on_page:
+                pool.update(coverage_tokens(e.text))
+                if e.element_type == ElementType.EQUATION.value:
+                    pool.update(coverage_tokens((e.metadata or {}).get("raw_text", "")))
+                if e.caption:
+                    pool.update(coverage_tokens(e.caption))
+            hit = sum((ref & pool).values())
+            n = sum(ref.values())
+            ref_total += n
+            hit_total += hit
+            per_page[page_no] = round(hit / n, 4)
+            missing.update(ref - pool)
+        coverage = hit_total / ref_total if ref_total else 1.0
+        return {"text_coverage": round(coverage, 4), "text_coverage_pass": coverage >= limit,
+                "text_coverage_tokens": ref_total, "text_coverage_per_page": per_page,
+                "text_coverage_low_pages": sorted(p for p, v in per_page.items() if v < 0.9),
+                "text_coverage_missing": missing.most_common(8)}
+
+
 class ParsingQualityGatePipeline:
     """Orchestrates all 7 deterministic quality gates and computes ConfidenceVectors."""
 
@@ -367,8 +527,12 @@ class ParsingQualityGatePipeline:
         elements: Sequence[DocumentElement],
         page_width: float = 612.0,
         page_height: float = 792.0,
+        page_sizes: dict[int, tuple[float, float]] | None = None,
     ) -> dict[str, Any]:
-        """Audit elements, calibrate confidence vectors, and produce document certification."""
+        """Audit elements, calibrate confidence vectors, and produce document certification.
+
+        ``page_sizes`` maps page number -> (width, height); pages not listed use ``page_width``/``page_height``.
+        """
         element_results: list[dict[str, Any]] = []
         flagged_remediations: list[dict[str, Any]] = []
 
@@ -408,8 +572,9 @@ class ParsingQualityGatePipeline:
         gap_results: list[dict[str, Any]] = []
         for p in sorted(pages):
             p_elements = [e for e in elements if e.page == p]
+            width, height = (page_sizes or {}).get(p, (page_width, page_height))
             geo_issues = self.geo_gate.evaluate_page_elements(
-                p_elements, page_width=page_width, page_height=page_height
+                p_elements, page_width=width, page_height=height
             )
             for g in geo_issues:
                 record = {
@@ -432,6 +597,7 @@ class ParsingQualityGatePipeline:
                 "passed": False,
                 "score": order_res.score,
                 "issues": order_res.issues,
+                "pages": order_res.metadata.get("bad_pages", []),
             })
 
         # 4. Reference link consistency audit
@@ -446,7 +612,9 @@ class ParsingQualityGatePipeline:
 
         total_checked = len(element_results)
         passed_count = sum(1 for r in element_results if r["passed"])
-        quality_score = (passed_count / max(total_checked, 1)) * 100.0
+        # A blank or vector-only page has nothing to check: that is a vacuous pass, not a 0/0 failure.
+        quality_score = (passed_count / total_checked) * 100.0 if total_checked else 100.0
+        order_meta = order_res.metadata
 
         return {
             "total_elements_audited": total_checked,
@@ -457,6 +625,11 @@ class ParsingQualityGatePipeline:
             "element_results": element_results,
             "gap_anomalies_count": len(gap_results),
             "reading_order_score": order_res.score,
+            "reading_order_violation_rate": order_meta.get("violation_rate", 0.0),
+            "reading_order_steps": order_meta.get("steps", 0),
+            "reading_order_backwards": order_meta.get("backwards_steps", 0),
+            "reading_order_bad_pages": order_meta.get("bad_pages", []),
+            "quality_note": "no auditable elements (vacuous pass)" if not total_checked else None,
             "reference_link_score": ref_res.score,
             "certified": (quality_score >= 80.0 and len(gap_results) == 0),
         }
