@@ -52,8 +52,9 @@ def select_diverse_chunks_mmr(
     """
     if not candidates:
         return []
-    if len(candidates) <= limit:
-        return list(candidates)
+    if limit <= 0:
+        return []
+    limit = min(limit, len(candidates))
 
     n = len(candidates)
     selected_indices: list[int] = []

@@ -117,7 +117,9 @@ class SupportingEvidenceSelector:
             return top_keys, delivered, []
 
         # 3. Paragraph-calibrated policy: score individual atomic source paragraphs
-        candidate_slice = list(ordered_candidates)[: max(len(selected_focal), self.citation_top_k * 2)]
+        # The caller supplies all delivered sources, including dependencies outside
+        # the reranked pool. Visibility and scoring, not retrieval rank, limit citations.
+        candidate_slice = list(ordered_candidates)
         atomic_entries: list[dict[str, Any]] = []
         seen_keys: set[str] = set()
 

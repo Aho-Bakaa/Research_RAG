@@ -99,6 +99,36 @@ def mean(values):
     return sum(values) / len(values) if values else None
 
 
+def complete_reference(evidence, reference_sets):
+    found = set(evidence)
+    return any(set(reference) <= found for reference in reference_sets)
+
+
+def selection_diagnostics(records):
+    """Post-hoc evidence loss accounting; annotations never enter selection."""
+    totals, transitions, eligible = Counter(), Counter(), 0
+    for record in records:
+        trace = record['retrieval'].get('selection_trace')
+        gold_sets = [set(r['evidence']) for r in record['references'] if r['evidence']]
+        if not trace or not gold_sets:
+            continue
+        eligible += 1
+        complete = lambda evidence: complete_reference(evidence, gold_sets)
+        pool = [e for c in record['retrieval']['rankings']['reranked'] for e in c['evidence']]
+        flags = {'reranked_pool': complete(pool), 'top_k': complete(trace['top_k_evidence']),
+                 'offered': complete(trace['offered_evidence']),
+                 'context': bool(context_metrics(record['retrieval']['context'], record['references'])['complete_reference_coverage']),
+                 'citations': complete(record['predicted_evidence'])}
+        for stage, value in flags.items():
+            totals[stage] += int(value)
+        for left, right in [('reranked_pool', 'top_k'), ('top_k', 'context'), ('context', 'citations')]:
+            transitions[f'{left}_to_{right}/lost'] += int(flags[left] and not flags[right])
+            transitions[f'{left}_to_{right}/recovered'] += int(not flags[left] and flags[right])
+    return {'eligible_questions': eligible, 'complete_reference_counts': dict(totals),
+            'transitions': dict(transitions),
+            'note': 'Annotation coverage, not semantic answer sufficiency; citation precision is reported separately.'}
+
+
 def summarize(records, gen_ids):
     evidence = []
     evidence_precisions = []
@@ -159,6 +189,7 @@ def summarize(records, gen_ids):
     cm = [context_metrics(r["retrieval"]["context"], r["references"]) for r in records]
     return {
         "questions": len(records),
+        "selection_diagnostics": selection_diagnostics(records),
         "evidence_f1": mean(evidence),
         "evidence_macro_precision": mean(evidence_precisions),
         "evidence_macro_recall": mean(evidence_recalls),

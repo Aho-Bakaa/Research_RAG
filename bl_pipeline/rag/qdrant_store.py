@@ -56,9 +56,12 @@ class _FallbackInMemoryClient:
         limit: int = 5000,
         with_payload: bool = True,
         with_vectors: bool = False,
-    ) -> tuple[list[_FallbackPoint], None]:
-        pts = list(self._collections.get(collection_name, {}).values())[:limit]
-        return pts, None
+        offset: int | None = None,
+    ) -> tuple[list[_FallbackPoint], int | None]:
+        start = offset or 0
+        all_pts = list(self._collections.get(collection_name, {}).values())
+        end = start + limit
+        return all_pts[start:end], end if end < len(all_pts) else None
 
 
 class QdrantMultiTrackStore:
@@ -90,6 +93,10 @@ class QdrantMultiTrackStore:
                 self.client = QdrantClient(path=str(path))
             self._ensure_collections()
         else:
+            if location != ":memory:":
+                raise ImportError("qdrant-client is required for persistent or remote storage; only :memory: supports the fallback")
+            if distance is not None and str(distance).lower() != "cosine":
+                raise ValueError("The in-memory fallback supports cosine distance only")
             self.client = _FallbackInMemoryClient(TRACK_COLLECTIONS)
 
     def _ensure_collections(self) -> None:
@@ -124,17 +131,7 @@ class QdrantMultiTrackStore:
         if self._use_qdrant:
             points = []
             for chunk, vector in zip(chunks, embeddings):
-                payload = {
-                    "chunk_id": chunk.chunk_id,
-                    "parent_id": chunk.parent_id,
-                    "paper_id": chunk.paper_id,
-                    "page": chunk.page,
-                    "section_path": chunk.section_path,
-                    "heading_level": chunk.heading_level,
-                    "element_type": chunk.element_type,
-                    "content": chunk.content,
-                    **chunk.metadata,
-                }
+                payload = self._payload(chunk)
                 points.append(
                     qmodels.PointStruct(
                         id=chunk.chunk_id,
@@ -151,20 +148,86 @@ class QdrantMultiTrackStore:
 
         fallback_pts = []
         for chunk, vector in zip(chunks, embeddings):
-            payload = {
-                "chunk_id": chunk.chunk_id,
-                "parent_id": chunk.parent_id,
-                "paper_id": chunk.paper_id,
-                "page": chunk.page,
-                "section_path": chunk.section_path,
-                "heading_level": chunk.heading_level,
-                "element_type": chunk.element_type,
-                "content": chunk.content,
-                **chunk.metadata,
-            }
-            fallback_pts.append(_FallbackPoint(id=str(chunk.chunk_id), vector=list(vector), payload=payload))
+            fallback_pts.append(_FallbackPoint(id=str(chunk.chunk_id), vector=list(vector),
+                                               payload=self._payload(chunk)))
         self.client.upsert(track, fallback_pts)
         return len(fallback_pts)
+
+    @staticmethod
+    def _payload(chunk: StructuredChunk) -> dict[str, Any]:
+        """Payload of one point. Chunk metadata comes first so it can never overwrite the indexed core fields."""
+        return {
+            **(chunk.metadata or {}),
+            "chunk_id": chunk.chunk_id,
+            "parent_id": chunk.parent_id,
+            "paper_id": chunk.paper_id,
+            "page": chunk.page,
+            "section_path": chunk.section_path,
+            "heading_level": chunk.heading_level,
+            "element_type": chunk.element_type,
+            "content": chunk.content,
+        }
+
+    def vector_dim(self) -> int:
+        """Vector size actually stored in the collections (the constructor argument can be stale for a reopened
+        on-disk store)."""
+        if self._use_qdrant:
+            try:
+                params = self.client.get_collection(TRACK_COLLECTIONS[0]).config.params.vectors
+                size = getattr(params, "size", None)
+                if size:
+                    return int(size)
+            except Exception:  # pragma: no cover - remote/odd clients fall back to the declared size
+                pass
+        return int(self.vector_size)
+
+    def delete_papers(self, paper_ids: Sequence[str], tracks: Sequence[str] | None = None) -> None:
+        """Remove every point of the given papers, so re-indexing never leaves stale points. By default all content
+        tracks and the parent track; the ``memory`` track is not derived from the paper text and is kept."""
+        ids = [str(p) for p in paper_ids if p is not None]
+        if not ids:
+            return
+        for track in (tracks or [t for t in TRACK_COLLECTIONS if t != "memory"]):
+            if track not in TRACK_COLLECTIONS:
+                raise ValueError(f"Unknown track {track!r}")
+            if self._use_qdrant:
+                self.client.delete(
+                    collection_name=track,
+                    points_selector=qmodels.FilterSelector(filter=self._build_qdrant_filter({"paper_id": ids})),
+                    wait=True,
+                )
+            else:
+                col = self.client._collections.get(track, {})
+                for key in [k for k, pt in col.items() if pt.payload.get("paper_id") in ids]:
+                    del col[key]
+
+    @staticmethod
+    def normalize_filter(payload_filter: dict[str, Any] | None) -> dict[str, Any]:
+        """Canonical payload filter shared by the in-process and Qdrant paths.
+
+        ``None`` values and ``None`` list members are dropped, whole floats become ints (``page=2.0``), and list-like
+        values become lists. Dict or other unhashable values raise ``ValueError``.
+        """
+        out: dict[str, Any] = {}
+        for key, value in (payload_filter or {}).items():
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple, set, frozenset)):
+                members = [QdrantMultiTrackStore._scalar(key, v) for v in value if v is not None]
+                out[key] = members
+            else:
+                out[key] = QdrantMultiTrackStore._scalar(key, value)
+        return out
+
+    @staticmethod
+    def _scalar(key: str, value: Any) -> Any:
+        if isinstance(value, bool) or isinstance(value, (int, str)):
+            return value
+        if isinstance(value, float):
+            return int(value) if value.is_integer() else value
+        if hasattr(value, "item"):  # numpy scalar
+            return QdrantMultiTrackStore._scalar(key, value.item())
+        raise ValueError(f"Filter value for {key!r} must be a string, number or a list of them, got {type(value).__name__}")
 
     @staticmethod
     def _matches_filter(payload: dict[str, Any], payload_filter: dict[str, Any] | None) -> bool:
@@ -216,7 +279,7 @@ class QdrantMultiTrackStore:
 
         q_arr = np.asarray(query_vector, dtype=np.float32)
         q_norm = float(np.linalg.norm(q_arr))
-        pts, _ = self.client.scroll(track, limit=100000)
+        pts = list(self.client._collections.get(track, {}).values())
         scored = []
         for pt in pts:
             if not self._matches_filter(pt.payload, payload_filter):
@@ -257,16 +320,21 @@ class QdrantMultiTrackStore:
     def _build_qdrant_filter(payload_filter: dict[str, Any]) -> Any:
         """Convert a python dict into Qdrant must condition filter."""
         must_clauses: list[Any] = []
-        for key, value in payload_filter.items():
-            if value is None:
-                continue
-            if isinstance(value, (list, tuple, set)):
-                must_clauses.append(
-                    qmodels.FieldCondition(
-                        key=key,
-                        match=qmodels.MatchAny(any=list(value)),
-                    )
-                )
+        for key, value in QdrantMultiTrackStore.normalize_filter(payload_filter).items():
+            if isinstance(value, list):
+                strings = [v for v in value if isinstance(v, str)]
+                numbers = [v for v in value if not isinstance(v, str)]
+                alternatives = []
+                if strings:
+                    alternatives.append(qmodels.FieldCondition(key=key, match=qmodels.MatchAny(any=strings)))
+                if numbers and all(isinstance(v, int) and not isinstance(v, bool) for v in numbers):
+                    alternatives.append(qmodels.FieldCondition(key=key, match=qmodels.MatchAny(any=numbers)))
+                else:
+                    alternatives.extend(qmodels.FieldCondition(key=key, match=qmodels.MatchValue(value=v))
+                                        for v in numbers)
+                if not alternatives:  # an empty list allows nothing
+                    alternatives.append(qmodels.FieldCondition(key=key, match=qmodels.MatchAny(any=["\0none"])))
+                must_clauses.append(alternatives[0] if len(alternatives) == 1 else qmodels.Filter(should=alternatives))
             else:
                 must_clauses.append(
                     qmodels.FieldCondition(

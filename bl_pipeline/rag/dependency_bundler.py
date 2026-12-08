@@ -8,15 +8,15 @@ Addresses Priority 1 & Priority 3 in findings.md:
   3. unit_and_parameter_link: links chunks sharing specialized scientific symbols/parameters (e.g. Re_theta, Tu, F1, BLEU).
   4. local_discourse_window: links sequential reading-order sibling chunks (+/- 1) within the same section.
 - Supports controlled experimental modes:
-  - 'automatic': typed scientific dependency links prioritized by link type and query relevance.
+  - 'automatic': transitive typed links, seeded with focal and local-window context.
   - 'local_window': +/- 1 sibling chunks in reading order.
   - 'shuffled': null-hypothesis control substituting random same-paper chunks of matched token length.
   - 'oracle': diagnostic mode linking gold-annotated evidence chunks when oracle references are provided.
-- Resolves infeasible bundles explicitly under the token ceiling and records dropped links.
+- Proposes typed closures; the serialized-context packer admits or rejects whole bundles.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 import hashlib
 import random
 import re
@@ -25,6 +25,7 @@ from typing import Any, Callable, Sequence
 from bl_pipeline.rag.graph.structure_graph import DocumentStructureGraph
 from bl_pipeline.rag.hybrid_search import tokenize_scientific_text
 from bl_pipeline.rag.structured_chunker import StructuredChunk
+from bl_pipeline.rag.token_budgeter import RetrievedFocalItem, SemanticTokenBudgeter
 
 _FIG_ID_RX = re.compile(r"\b(?:fig(?:ure|s|\.)?)\s*([0-9]+(?:\.[0-9]+)*[a-z]?)\b", re.IGNORECASE)
 _TAB_ID_RX = re.compile(r"\b(?:tab(?:le|s|\.)?)\s*([0-9]+(?:\.[0-9]+)*[a-z]?)\b", re.IGNORECASE)
@@ -52,18 +53,6 @@ class DependencyLink:
     priority: int
     query_score: float = 0.0
     token_cost: int = 0
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass
-class DependencyBundleResult:
-    dependency_texts_by_focal_id: dict[str, list[str]] = field(default_factory=dict)
-    proposed_links: list[dict[str, Any]] = field(default_factory=list)
-    admitted_links: list[dict[str, Any]] = field(default_factory=list)
-    dropped_infeasible_links: list[dict[str, Any]] = field(default_factory=list)
-    link_type_counts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -199,127 +188,71 @@ class ScientificDependencyBundler:
 
         return out
 
-    def resolve_bundles(
-        self,
-        focal_chunks: Sequence[StructuredChunk],
-        query: str,
-        token_budget: int,
-        base_focal_tokens: int,
-        chunk_score_map: dict[str, float] | None = None,
-        mode: str = "automatic",
-        oracle_evidence: Sequence[str] | None = None,
-    ) -> DependencyBundleResult:
-        """Resolve dependency links for focal chunks under an explicit token ceiling."""
+    def propose_bundles(self, focal_chunks, query, chunk_score_map=None,
+                        mode='automatic', oracle_evidence=None):
+        """Propose transitive typed closures; budget admission belongs to the packer.
+
+        Local discourse neighbors are one hop only. Oracle mode requires an explicit
+        annotation list, including [] for no evidence. Shuffled controls match exact
+        serialized standalone unit lengths, including source headers. Final joint
+        rendering is still checked by the packer. Unmatched bundles are excluded.
+        """
+        if mode not in ('automatic', 'local_window', 'shuffled', 'oracle'):
+            raise ValueError('Unknown dependency mode')
+        if mode == 'oracle' and oracle_evidence is None:
+            raise ValueError('Oracle dependencies require explicit diagnostic evidence')
         score_map = chunk_score_map or {}
         q_tokens = set(tokenize_scientific_text(query))
         focal_ids = {c.chunk_id for c in focal_chunks}
-        used_texts = {self._canonical_text(c) for c in focal_chunks}
-
-        proposed: list[DependencyLink] = []
-
+        def unit_cost(c):
+            item = RetrievedFocalItem(c.chunk_id, c.paper_id, c.element_type,
+                self._canonical_text(c), section_path=c.section_path, page=c.page)
+            return self.token_counter(SemanticTokenBudgeter._render([item], {}))
+        bundles = []
         for focal in focal_chunks:
-            if mode == "oracle" and oracle_evidence:
-                # Diagnostic oracle links: find same-paper chunks containing remaining gold evidence
-                gold_clean = [e.removeprefix("FLOAT SELECTED: ").strip() for e in oracle_evidence if e.strip()]
-                for cand in self.paper_chunks.get(focal.paper_id, []):
-                    if cand.chunk_id in focal_ids:
-                        continue
-                    c_text = self._canonical_text(cand)
-                    if any(g and g in c_text for g in gold_clean):
-                        proposed.append(
-                            DependencyLink(
-                                source_chunk_id=focal.chunk_id,
-                                target_chunk_id=cand.chunk_id,
-                                link_type="oracle_evidence",
-                                anchor="gold_reference",
-                                target_text=c_text,
-                                priority=LINK_PRIORITY["oracle_evidence"],
-                                query_score=100.0,
-                                token_cost=self.token_counter(c_text),
-                            )
-                        )
-                continue
-
-            raw_links = self._find_automatic_links_for_chunk(
-                focal,
-                include_typed=(mode in ("automatic", "shuffled")),
-                include_local_window=True,
-            )
-
-            if mode == "shuffled" and raw_links:
-                # Replace each automatic link with a deterministic pseudo-random non-focal chunk from same paper
-                pool = [
-                    c for c in self.paper_chunks.get(focal.paper_id, [])
-                    if c.chunk_id not in focal_ids
-                ]
-                seed_int = int(hashlib.sha256(f"{query}:{focal.chunk_id}".encode("utf-8")).hexdigest()[:8], 16)
-                rng = random.Random(seed_int)
-                shuffled_pool = list(pool)
-                rng.shuffle(shuffled_pool)
-                for (orig_target, _, orig_anchor), rand_target in zip(raw_links, shuffled_pool):
-                    t_text = self._canonical_text(rand_target)
-                    proposed.append(
-                        DependencyLink(
-                            source_chunk_id=focal.chunk_id,
-                            target_chunk_id=rand_target.chunk_id,
-                            link_type="shuffled_control",
-                            anchor=f"shuffled({orig_anchor})",
-                            target_text=t_text,
-                            priority=LINK_PRIORITY["shuffled_control"],
-                            query_score=float(score_map.get(rand_target.chunk_id, 0.0)),
-                            token_cost=self.token_counter(t_text),
-                        )
-                    )
-                continue
-
-            for target, ltype, anchor in raw_links:
-                if target.chunk_id in focal_ids:
-                    continue
-                t_text = self._canonical_text(target)
-                if not t_text or t_text in used_texts:
-                    continue
-                t_tokens = set(tokenize_scientific_text(t_text))
-                lex_overlap = len(q_tokens & t_tokens) / max(len(q_tokens), 1)
-                q_score = float(score_map.get(target.chunk_id, 0.0)) + 2.0 * lex_overlap
-                proposed.append(
-                    DependencyLink(
-                        source_chunk_id=focal.chunk_id,
-                        target_chunk_id=target.chunk_id,
-                        link_type=ltype,
-                        anchor=anchor,
-                        target_text=t_text,
-                        priority=LINK_PRIORITY.get(ltype, 9),
-                        query_score=round(q_score, 4),
-                        token_cost=self.token_counter(t_text),
-                    )
-                )
-
-        # Sort proposed links by (priority ascending, query_score descending, token_cost ascending)
-        proposed.sort(key=lambda x: (x.priority, -x.query_score, x.token_cost))
-
-        remaining_budget = max(0, token_budget - base_focal_tokens)
-        admitted: list[DependencyLink] = []
-        dropped: list[DependencyLink] = []
-        by_focal: dict[str, list[str]] = {}
-        type_counts: dict[str, int] = {}
-
-        for link in proposed:
-            if link.target_text in used_texts:
-                continue
-            cost = link.token_cost + 4
-            if cost <= remaining_budget:
-                remaining_budget -= cost
-                used_texts.add(link.target_text)
-                admitted.append(link)
-                by_focal.setdefault(link.source_chunk_id, []).append(link.target_text)
-                type_counts[link.link_type] = type_counts.get(link.link_type, 0) + 1
+            links, seen, queue = [], {focal.chunk_id}, [focal]
+            if mode == 'oracle':
+                gold = [e.removeprefix('FLOAT SELECTED: ').strip() for e in oracle_evidence]
+                raw = [(c, 'oracle_evidence', 'gold_reference', focal.chunk_id)
+                       for c in self.paper_chunks.get(focal.paper_id, [])
+                       if c.chunk_id != focal.chunk_id and any(g and g in self._canonical_text(c) for g in gold)]
             else:
-                dropped.append(link)
-
-        return DependencyBundleResult(
-            dependency_texts_by_focal_id=by_focal,
-            proposed_links=[l.to_dict() for l in proposed],
-            admitted_links=[l.to_dict() for l in admitted],
-            dropped_infeasible_links=[l.to_dict() for l in dropped],
-            link_type_counts=type_counts,
-        )
+                raw = []
+                while queue:
+                    current = queue.pop(0)
+                    for target, kind, anchor in self._find_automatic_links_for_chunk(
+                            current, include_typed=mode != 'local_window',
+                            include_local_window=current.chunk_id == focal.chunk_id):
+                        if target.chunk_id in seen:
+                            continue
+                        seen.add(target.chunk_id)
+                        raw.append((target, kind, anchor, current.chunk_id))
+                        if mode != 'local_window':
+                            queue.append(target)
+            unmatched = []
+            if mode == 'shuffled':
+                rng = random.Random(hashlib.sha256(f'{query}:{focal.chunk_id}'.encode()).hexdigest())
+                excluded = focal_ids | {c.chunk_id for c, _, _, _ in raw}
+                pool = [c for c in self.paper_chunks.get(focal.paper_id, []) if c.chunk_id not in excluded]
+                replacements = []
+                used = set()
+                for original, kind, anchor, source in raw:
+                    cost = unit_cost(original)
+                    matches = [c for c in pool if c.chunk_id not in used
+                               and unit_cost(c) == cost]
+                    if not matches:
+                        unmatched.append(original.chunk_id)
+                        continue
+                    target = rng.choice(matches)
+                    used.add(target.chunk_id)
+                    replacements.append((target, 'shuffled_control', anchor, focal.chunk_id))
+                raw = replacements
+            for target, kind, anchor, source in raw:
+                text = self._canonical_text(target)
+                lexical = len(q_tokens & set(tokenize_scientific_text(text))) / max(1, len(q_tokens))
+                links.append(DependencyLink(source, target.chunk_id, kind, anchor, text,
+                             LINK_PRIORITY[kind], float(score_map.get(target.chunk_id, 0)) + 2 * lexical,
+                             self.token_counter(text)).to_dict())
+            bundles.append({'focal_id': focal.chunk_id, 'links': links,
+                            'unmatched_control_ids': unmatched})
+        return bundles

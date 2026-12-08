@@ -1,9 +1,10 @@
-"""dedup.py — Exact-hash and near-duplicate deduplication at index and candidate pool time.
+"""dedup.py — Exact-hash and near-duplicate removal for candidate pools.
 
-Implements rule 5 of section 4 in RAG_ARCHITECTURE.md:
-- Exact-hash dedup via text normalization and SHA-256.
-- Near-duplicate dedup via MinHash / token-set Jaccard / embedding cosine similarity.
-- Keeps occurrence with most context; flags or filters redundant duplicates.
+- Exact duplicates: SHA-256 of the normalised text.
+- Near duplicates: token-set Jaccard at or above a threshold.
+- ``drop_near_duplicates`` works on a ranked list and always keeps the better-ranked copy, so a pool never
+  spends reranker windows or context budget on the same passage twice (boilerplate, repeated captions,
+  text shared by a paper and its preprint).
 """
 from __future__ import annotations
 
@@ -100,3 +101,53 @@ def deduplicate_chunks(
             unique_texts.append(raw_text)
 
     return unique_chunks
+
+
+_NEGATIONS = frozenset("not no never without cannot non neither nor".split())
+
+
+def _facts(norm: str) -> tuple:
+    """Tokens that flip the meaning of an otherwise near-identical passage: numbers (in order) and negations."""
+    tokens = norm.split()
+    return (tuple(t for t in tokens if any(ch.isdigit() for ch in t)),
+            tuple(sorted(t for t in tokens if t in _NEGATIONS)))
+
+
+def drop_near_duplicates(texts: Sequence[str], threshold: float = 0.90,
+                         exact_only: Sequence[bool] | None = None) -> tuple[list[int], dict[int, int]]:
+    """Positions to keep, in order, and ``{dropped_position: kept_position}``.
+
+    ``exact_only[i]`` marks equations and tables: signs, operators and order carry their meaning, so only a copy
+    identical up to case and whitespace is dropped. Prose is also near-matched, but never across differing numbers
+    or negations. ``texts`` must already be ranked best-first. Token sets are built once, so a pool of a few hundred
+    candidates costs a few thousand set operations, not a re-normalisation per pair.
+    """
+    token_sets: list[frozenset[str]] = []
+    facts: list[tuple] = []
+    hashes: dict[str, int] = {}
+    kept: list[int] = []
+    dropped: dict[int, int] = {}
+    for pos, text in enumerate(texts):
+        norm = normalize_text_for_dedup(text)
+        tokens = frozenset(norm.split())
+        token_sets.append(tokens)
+        facts.append(_facts(norm))
+        strict = bool(exact_only and exact_only[pos])
+        # Strict chunks are hashed with their punctuation, so a flipped sign is a different text.
+        key = "=" + " ".join(str(text).lower().split()) if strict else norm
+        if not key.strip("= "):
+            kept.append(pos)
+            continue
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        if digest in hashes:
+            dropped[pos] = hashes[digest]
+            continue
+        twin = None if strict else next(
+            (k for k in kept if token_sets[k] and tokens and not (exact_only and exact_only[k]) and facts[k] == facts[pos]
+             and len(tokens & token_sets[k]) / len(tokens | token_sets[k]) >= threshold), None)
+        if twin is not None:
+            dropped[pos] = twin
+            continue
+        hashes[digest] = pos
+        kept.append(pos)
+    return kept, dropped

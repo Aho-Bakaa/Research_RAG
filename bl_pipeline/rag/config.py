@@ -54,10 +54,11 @@ class RAGConfig:
     evidence_k: int = 5
     context_budget: int = 2048
     gate_threshold: float | None = None
+    domain_checks: bool = False
     expand_parents: bool = True
     context_policy: str = 'parent_expansion'
     dependency_mode: str = 'automatic'
-    evidence_selection_policy: str = 'all_focal'
+    evidence_selection_policy: str = 'top_k_chunks'  # 'all_focal' reproduces runs made before 2026-12-09
     citation_top_k: int = 2
     citation_min_logit: float = -1.0
     citation_margin: float = 2.5
@@ -68,8 +69,36 @@ class RAGConfig:
     max_encoder_tokens: int = 480
     allow_paper_id_boost: bool = False
     query_instruction: str = 'Represent this sentence for searching relevant passages: '
+    # Domain pack name or YAML path (rag/domain). None keeps the system
+    # domain-neutral; domain_checks then falls back to the legacy
+    # boundary-layer pack for backward compatibility.
+    domain_pack: str | None = None
+    # Map symbol aliases to canonical forms for lexical (BM25) matching only.
+    # Requires a domain pack with a symbol dictionary.
+    normalize_symbols: bool = False
+    # Retrieval-time options (all off by default so published QASPER numbers stay reproducible).
+    # query_routing: rule-based query router re-weights fused scores by element track (text/equation/table/figure)
+    #   and boosts chunks that carry a cited Eq./Fig./section number.
+    # dedup_pool: drop near-duplicate candidates (token Jaccard >= dedup_threshold), keeping the better-ranked copy.
+    # parent_rrf_weight: add a third RRF list that ranks each child by how well its parent *section* matches the
+    #   query (small-to-big retrieval); 0 disables it.
+    query_routing: bool = False
+    dedup_pool: bool = False
+    dedup_threshold: float = 0.90
+    parent_rrf_weight: float = 0.0
+    # Context source headers: 'uuid' (full chunk id, benchmark default) or 'short' ([S1] paper, page, section),
+    # which cited answers use and which costs far fewer context tokens.
+    source_labels: str = 'uuid'
 
     def __post_init__(self):
+        if self.source_labels not in ('uuid', 'short'):
+            raise ValueError(f'Unsupported source_labels: {self.source_labels!r}')
+        if self.domain_pack is not None or self.normalize_symbols:
+            from bl_pipeline.rag.domain import load_domain_pack
+            from bl_pipeline.rag.crag_gate import DEFAULT_DOMAIN_PACK
+            pack = load_domain_pack(self.domain_pack or DEFAULT_DOMAIN_PACK)
+            if self.normalize_symbols and pack.symbols_path is None:
+                raise ValueError(f'normalize_symbols needs a domain pack with a symbol dictionary; {pack.name!r} has none')
         if min(self.retrieval_k, self.rerank_k, self.evidence_k, self.context_budget) <= 0:
             raise ValueError('All sizes must be positive')
         if self.rerank_k > self.retrieval_k:
@@ -88,6 +117,10 @@ class RAGConfig:
             raise ValueError('mmr_lambda must be in [0.0, 1.0]')
         if self.max_encoder_tokens <= 0:
             raise ValueError('max_encoder_tokens must be positive')
+        if not (0.0 < self.dedup_threshold <= 1.0):
+            raise ValueError('dedup_threshold must be in (0, 1]')
+        if self.parent_rrf_weight < 0:
+            raise ValueError('parent_rrf_weight must be non-negative')
 
     def to_dict(self):
         return asdict(self)

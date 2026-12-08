@@ -5,6 +5,7 @@ prediction files. Each run directory is bound to its immutable manifest.
 """
 from __future__ import annotations
 
+import zipfile
 import argparse
 from dataclasses import asdict
 import hashlib
@@ -139,6 +140,27 @@ def source_hash():
     )
 
 
+def preserve_source(directory, expected_hash):
+    path = directory / 'source.zip'
+    if path.exists():
+        with zipfile.ZipFile(path) as archive:
+            hashes = {name: hashlib.sha256(archive.read(name)).hexdigest() for name in archive.namelist()}
+    else:
+        base = Path(__file__).parent
+        sources = {p.relative_to(base).as_posix(): p.read_bytes()
+                   for p in sorted(base.rglob('*.py')) if 'tests' not in p.parts}
+        hashes = {name: hashlib.sha256(raw).hexdigest() for name, raw in sources.items()}
+        if digest(hashes) != expected_hash:
+            raise ValueError('Source changed before archive creation')
+        temp = path.with_suffix('.tmp')
+        with zipfile.ZipFile(temp, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, raw in sources.items():
+                archive.writestr(name, raw)
+        temp.replace(path)
+    if digest(hashes) != expected_hash:
+        raise ValueError('Source archive does not match manifest')
+
+
 def bind_manifest(directory, manifest):
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "manifest.json"
@@ -175,9 +197,13 @@ def parse_args():
     p.add_argument("--context_budget", type=int, default=2048)
     p.add_argument("--gate_threshold", type=float, default=None)
     p.add_argument("--no_parent_expansion", action="store_true")
+    p.add_argument("--domain_checks", action="store_true", help="Opt in to the domain pack's gap checks on delivered context")
+    p.add_argument("--domain_pack", default=None, help="Built-in domain pack name or YAML path (default: none)")
+    p.add_argument("--normalize_symbols", action="store_true", help="Canonicalize symbol aliases for BM25 using the domain pack")
     p.add_argument("--context_policy", choices=list(VALID_CONTEXT_POLICIES), default="parent_expansion")
     p.add_argument("--dependency_mode", choices=list(VALID_DEPENDENCY_MODES), default="automatic")
-    p.add_argument("--evidence_selection_policy", choices=list(VALID_EVIDENCE_POLICIES), default="all_focal")
+    p.add_argument("--evidence_selection_policy", choices=list(VALID_EVIDENCE_POLICIES),
+                   default=RAGConfig.evidence_selection_policy)
     p.add_argument("--citation_top_k", type=int, default=2)
     p.add_argument("--citation_min_logit", type=float, default=-1.0)
     p.add_argument("--citation_margin", type=float, default=2.5)
@@ -202,6 +228,12 @@ def run(args, pipeline=None, client=None, token_counter=None):
         raise ValueError("Invalid sample limits")
     if args.max_output_tokens <= 0 or args.request_delay < 0:
         raise ValueError("Invalid generation configuration")
+    if getattr(args, 'tokenizer_role', None) == 'reader' and not args.llm_model:
+        raise ValueError('A reader tokenizer requires an explicit reader model identity')
+    dependency_oracle = getattr(args, 'dependency_mode', 'automatic') == 'oracle'
+    if dependency_oracle and (getattr(args, 'context_policy', '') != 'dependency_bundle' or args.oracle_gold_evidence):
+        raise ValueError('Dependency oracle requires dependency_bundle and cannot combine with gold-context mode')
+    gold_assisted = bool(args.oracle_gold_evidence or dependency_oracle)
     data_path = Path(args.dev_path)
     data = json.loads(data_path.read_text(encoding="utf-8"))
     rng = random.Random(args.seed)
@@ -215,7 +247,7 @@ def run(args, pipeline=None, client=None, token_counter=None):
     eligible_gen_ids = [
         qa["question_id"]
         for _, qa in queries
-        if not args.oracle_gold_evidence or reader_diagnostic_eligible(references(qa))
+        if not gold_assisted or reader_diagnostic_eligible(references(qa))
     ]
     gen_ids = set(
         eligible_gen_ids
@@ -239,10 +271,13 @@ def run(args, pipeline=None, client=None, token_counter=None):
         evidence_k=args.evidence_k,
         context_budget=args.context_budget,
         gate_threshold=args.gate_threshold,
+        domain_checks=getattr(args, "domain_checks", False),
+        domain_pack=getattr(args, "domain_pack", None),
+        normalize_symbols=getattr(args, "normalize_symbols", False),
         expand_parents=not args.no_parent_expansion,
         context_policy=effective_context_policy,
         dependency_mode=getattr(args, "dependency_mode", "automatic"),
-        evidence_selection_policy=getattr(args, "evidence_selection_policy", "all_focal"),
+        evidence_selection_policy=getattr(args, "evidence_selection_policy", RAGConfig.evidence_selection_policy),
         citation_top_k=getattr(args, "citation_top_k", 2),
         citation_min_logit=getattr(args, "citation_min_logit", -1.0),
         citation_margin=getattr(args, "citation_margin", 2.5),
@@ -272,6 +307,8 @@ def run(args, pipeline=None, client=None, token_counter=None):
         "tokenizer_role": tok_role or ("proxy" if tok_is_proxy else "reader"),
         "tokenizer_is_proxy": tok_is_proxy,
         "oracle_gold_evidence": bool(args.oracle_gold_evidence),
+        "gold_assisted": gold_assisted,
+        "evaluation_condition": "oracle_dependency_diagnostic" if dependency_oracle else "gold_context_diagnostic" if gold_assisted else "end_to_end_rag",
         "gold_context_policy": "shortest_nonempty_reference_whole_units_v1" if args.oracle_gold_evidence else None,
         "generation_eligible_ids": eligible_gen_ids,
         "provider": args.llm_provider,
@@ -295,6 +332,7 @@ def run(args, pipeline=None, client=None, token_counter=None):
             os.write(fd, str(os.getpid()).encode())
         finally:
             os.close(fd)
+        preserve_source(out, manifest["source_sha256"])
         counter = token_counter or load_token_counter(args.tokenizer)
         record_dir = out / "records"
         record_dir.mkdir(exist_ok=True)
@@ -358,6 +396,7 @@ def run(args, pipeline=None, client=None, token_counter=None):
                                 time.sleep(args.request_delay)
                     record = {
                         "schema_version": 2,
+                        "evaluation_condition": manifest["evaluation_condition"],
                         "run_id": run_id,
                         "question_id": qid,
                         "paper_id": pid,
@@ -398,6 +437,15 @@ def run(args, pipeline=None, client=None, token_counter=None):
             }
             report["retrieval"] = None
             report["evidence_f1"] = None
+        if dependency_oracle:
+            report['evaluation_condition'] = 'oracle_dependency_diagnostic'
+            report['diagnostic_metrics'] = {key: report[key] for key in ('retrieval', 'context', 'evidence_f1', 'generation')}
+            report['retrieval'] = report['context'] = report['evidence_f1'] = None
+            report['generation'] = {**report['generation'], 'answer_f1': None,
+                                    'answer_f1_by_best_reference_type': {}}
+        report['gold_assisted'] = gold_assisted
+        report.setdefault('evaluation_condition', manifest['evaluation_condition'])
+        report['dependency_mode'] = config.dependency_mode
         report.update({
             "run_id": run_id,
             "papers": len(pids),
@@ -417,11 +465,15 @@ def run(args, pipeline=None, client=None, token_counter=None):
             },
         })
         atomic_json(out / "report.json", report)
-        temp = out / "predictions.jsonl.tmp"
+        prediction_name = "diagnostic_predictions.jsonl" if gold_assisted else "predictions.jsonl"
+        temp = out / (prediction_name + ".tmp")
         with temp.open("w", encoding="utf-8") as f:
             for r in records:
-                f.write(json.dumps({k: r[k] for k in ("question_id", "predicted_answer", "predicted_evidence")}) + "\n")
-        temp.replace(out / "predictions.jsonl")
+                prediction = {k: r[k] for k in ("question_id", "predicted_answer", "predicted_evidence")}
+                if gold_assisted:
+                    prediction['evaluation_condition'] = manifest['evaluation_condition']
+                f.write(json.dumps(prediction) + "\n")
+        temp.replace(out / prediction_name)
         print(json.dumps(report, indent=2))
         return report
     finally:
