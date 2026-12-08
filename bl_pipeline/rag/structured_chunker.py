@@ -104,40 +104,9 @@ class StructurePreservingChunker:
         """Split a single overlong paragraph along sentence/clause boundaries if max_encoder_tokens is set."""
         if not self.max_encoder_tokens:
             return [text]
-        header_overhead = self.token_counter(f"Section: {section_path}\n") + 4
-        budget = max(64, self.max_encoder_tokens - header_overhead)
-        if self.token_counter(text) <= budget:
-            return [text]
-
-        sentences = [s.strip() for s in SENTENCE_SPLIT_RX.split(text.strip()) if s.strip()]
-        if len(sentences) <= 1:
-            # Fallback to word-boundary windows if paragraph has no sentence breaks
-            words = text.split()
-            segments: list[str] = []
-            curr_words: list[str] = []
-            for w in words:
-                candidate = " ".join(curr_words + [w])
-                if curr_words and self.token_counter(candidate) > budget:
-                    segments.append(" ".join(curr_words))
-                    curr_words = [w]
-                else:
-                    curr_words.append(w)
-            if curr_words:
-                segments.append(" ".join(curr_words))
-            return segments or [text]
-
-        segments = []
-        curr_sents: list[str] = []
-        for s in sentences:
-            candidate = " ".join(curr_sents + [s])
-            if curr_sents and self.token_counter(candidate) > budget:
-                segments.append(" ".join(curr_sents))
-                curr_sents = [s]
-            else:
-                curr_sents.append(s)
-        if curr_sents:
-            segments.append(" ".join(curr_sents))
-        return segments or [text]
+        from bl_pipeline.rag.encoder_budget import split_to_fit
+        prefix = f"Section: {section_path}\n"
+        return split_to_fit(text, lambda part: self.token_counter(prefix + part) <= self.max_encoder_tokens)
 
     def chunk_elements(
         self,
@@ -335,6 +304,9 @@ class StructurePreservingChunker:
             # Flush any remaining paragraph elements in section
             _flush_accumulator()
 
+        if self.max_encoder_tokens:
+            from bl_pipeline.rag.encoder_budget import segment_chunks
+            chunks = segment_chunks(chunks, self.token_counter, self.max_encoder_tokens)
         return chunks
 
     def _chunk_table(
@@ -452,8 +424,22 @@ class StructurePreservingChunker:
         parts = []
         fig_ref = el.figure_ref or (el.metadata or {}).get("table_ref") or "Figure"
         parts.append(f"[{fig_ref}]")
-        if el.caption or el.text:
-            parts.append(f"Caption: {el.caption or el.text}")
+        description = getattr(getattr(el, "canonical_figure", None), "vlm_description", None)
+        if isinstance(getattr(el, "canonical_figure", None), dict):
+            description = el.canonical_figure.get("vlm_description")
+        caption_text = el.caption
+        if not caption_text and el.text:
+            # No caption: the element text is the only label. The router's text already embeds the description
+            # ("[plot]" newline "Description: ..."), so repeating it as a caption would duplicate it in the chunk.
+            fallback = el.text
+            if description and description in fallback:
+                fallback = fallback.replace(f"Description: {description}", "").replace(description, "")
+            fallback = re.sub(r"^\s*\[[^\]\n]{0,40}\]\s*$", "", fallback.strip()).strip()
+            caption_text = fallback or None
+        if caption_text:
+            parts.append(f"Caption: {caption_text}")
+        if description:
+            parts.append(f"Description: {description}")
         if prev_p:
             parts.append(f"Preceding context: {prev_p[:250]}")
         if next_p:
@@ -465,7 +451,7 @@ class StructurePreservingChunker:
             "figure_ref": el.figure_ref,
             "table_ref": (el.metadata or {}).get("table_ref"),
             "input_format": (el.metadata or {}).get("input_format"),
-            "caption": el.caption or el.text,
+            "caption": caption_text,
             "bbox": el.bbox,
             "reading_order": el.reading_order,
             "confidence": el.confidence.to_dict() if el.confidence else {},

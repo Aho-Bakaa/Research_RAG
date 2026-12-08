@@ -89,6 +89,8 @@ class ConfidenceVector:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> ConfidenceVector:
+        if isinstance(d, cls):
+            return d
         return cls(**d)
 
 
@@ -109,6 +111,15 @@ class PageTriageResult:
         d = asdict(self)
         d["page_mode"] = self.page_mode.value
         return d
+
+
+    @classmethod
+    def from_dict(cls, d):
+        if isinstance(d, cls):
+            return d
+        values = dict(d)
+        values['page_mode'] = PageMode(values['page_mode'])
+        return cls(**values)
 
 
 @dataclass
@@ -137,6 +148,8 @@ class CanonicalTableCell:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> CanonicalTableCell:
+        if isinstance(d, cls):
+            return d
         cd = dict(d)
         if "content_type" in cd and isinstance(cd["content_type"], str):
             try:
@@ -225,6 +238,8 @@ class CanonicalTable:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> CanonicalTable:
+        if isinstance(d, cls):
+            return d
         cd = dict(d)
         if "cells" in cd and isinstance(cd["cells"], list):
             cd["cells"] = [
@@ -251,6 +266,8 @@ class PlotMetadata:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> PlotMetadata:
+        if isinstance(d, cls):
+            return d
         return cls(**d)
 
 
@@ -277,6 +294,8 @@ class CanonicalFigure:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> CanonicalFigure:
+        if isinstance(d, cls):
+            return d
         cd = dict(d)
         if "figure_type" in cd and isinstance(cd["figure_type"], str):
             try:
@@ -364,6 +383,8 @@ class DocumentElement:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> DocumentElement:
+        if isinstance(d, cls):
+            return d
         known_keys = {f for f in cls.__dataclass_fields__}
         filtered = {k: v for k, v in d.items() if k in known_keys}
         if "confidence" in filtered and isinstance(filtered["confidence"], dict):
